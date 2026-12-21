@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <unistd.h>
 
 namespace pr {
 
@@ -96,6 +97,39 @@ static inline void blend_px(uint8_t *dst, const uint8_t *src) {
     dst[3] = (uint8_t)std::min(255u, out_a);
 }
 
+std::string media_for(const Clip &c, const std::string &proxy_dir) {
+    if (proxy_dir.empty() || c.local_path.empty())
+        return c.local_path;
+
+    auto join = [](const std::string &d, const std::string &f) -> std::string {
+        if (d.empty())
+            return f;
+        char last = d.back();
+        return (last == '/' || last == '\\') ? d + f : d + "/" + f;
+    };
+
+    const std::string &p = c.local_path;
+    size_t sp = p.find_last_of("/\\");
+    std::string name = (sp == std::string::npos) ? p : p.substr(sp + 1);
+
+    // 1) 同名文件
+    std::string same = join(proxy_dir, name);
+    if (access(same.c_str(), R_OK) == 0)
+        return same;
+
+    // 2) 同主名、换容器（代理常被转成别的扩展名）
+    size_t dot = name.find_last_of('.');
+    std::string stem = (dot == std::string::npos) ? name : name.substr(0, dot);
+    for (const char *ext : {".mp4", ".mov", ".mkv", ".webm", ".m4v"}) {
+        std::string alt = join(proxy_dir, stem + ext);
+        if (access(alt.c_str(), R_OK) == 0)
+            return alt;
+    }
+
+    // 3) 回退原素材
+    return c.local_path;
+}
+
 bool compose_frame(const Timeline &tl, double t, const ComposeOpts &opt, std::vector<uint8_t> &out,
                    std::string &err) {
     int cw = opt.canvas_w > 0 ? opt.canvas_w : tl.width;
@@ -122,7 +156,7 @@ bool compose_frame(const Timeline &tl, double t, const ComposeOpts &opt, std::ve
         ClipState st = state_at(*c, t);
         Placement pl = placement_of(*c, st, cw, ch, tl.width, tl.height);
         LayerOpts lo;
-        lo.file = c->local_path;
+        lo.file = media_for(*c, opt.proxy_dir);
         lo.in_sec = source_time_at(*c, t);
         lo.dur_sec = 0.03;
         lo.out_w = pl.scale_w;

@@ -29,8 +29,13 @@ Placement placement_of(const Clip &c, int canvas_w, int canvas_h, int proj_w, in
 
 struct ComposeOpts {
     int canvas_w = 0, canvas_h = 0;  // 0 = 用工程画布
+    std::string proxy_dir;           // 代理剪辑目录（空 = 关闭），命中的层改用代理文件解码
     bool verbose = false;
 };
+
+// 代理剪辑：proxy_dir 里若有同名（或同主名换扩展名）的文件，就用它解码
+// 只影响视频解码，音频仍读原素材，保证音质与时长一致
+std::string media_for(const Clip &c, const std::string &proxy_dir);
 
 // 在时间 t 合成一帧（RGBA，canvas 大小）；out 会被 resize
 bool compose_frame(const Timeline &tl, double t, const ComposeOpts &opt, std::vector<uint8_t> &out,

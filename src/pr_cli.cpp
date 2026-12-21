@@ -24,6 +24,7 @@ static void usage() {
            "  --canvas WxH      覆盖输出画布（默认用工程画布）\n"
            "  --media-root DIR  素材根目录（工程里的 Windows 路径按 basename 到这里找）\n"
            "  --map 原名=本机路径  强制映射某个素材（可重复）\n"
+           "  --proxy DIR       代理剪辑模式：先到 DIR 找同名代理，找不到再用原素材\n"
            "  --all             按工程帧率把整条时间轴逐帧导出为 png 序列（-o 作前缀）\n"
            "  -v                详细输出\n");
 }
@@ -64,6 +65,8 @@ int main(int argc, char **argv) {
             }
         } else if (a == "--media-root" && i + 1 < argc)
             opt.media_root = argv[++i];
+        else if (a == "--proxy" && i + 1 < argc)
+            opt.proxy_dir = argv[++i];
         else if (a == "--map" && i + 1 < argc) {
             std::string kv = argv[++i];
             size_t eq = kv.find('=');
@@ -149,6 +152,7 @@ int main(int argc, char **argv) {
     pr::ComposeOpts co;
     co.canvas_w = cw;
     co.canvas_h = ch;
+    co.proxy_dir = opt.proxy_dir;
     co.verbose = verbose;
 
     if (all) {

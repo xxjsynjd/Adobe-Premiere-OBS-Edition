@@ -55,8 +55,8 @@ A1 440Hz / A2 880Hz。
 ./scripts/build-linux.sh /usr/include/obs /usr/include
 
 # 装进 OBS
-tar xzf APOE-1.1.0-linux-x86_64.tar.gz
-cd APOE-1.1.0-linux-x86_64 && ./install.sh
+tar xzf APOE-1.2.0-linux-x86_64.tar.gz
+cd APOE-1.2.0-linux-x86_64 && ./install.sh
 ```
 
 构建只需要 `g++ + zlib`：`.so` 里对 `libobs`/`gs_*` 的引用保持未定义，
@@ -88,8 +88,39 @@ cd APOE-1.1.0-linux-x86_64 && ./install.sh
 | 工程文件 | `.prproj`（gzip 或明文 XML 都认） |
 | 素材根目录 | 工程里存的是 Windows 路径，找不到时按文件名到这个目录找 |
 | 输出画布 | 留空 = 用工程 `<FrameRect>`；填 `1920x1080` 可覆盖并等比缩放 |
+| 使用代理剪辑模式 | 勾上后解码走代理文件（音频仍读原素材），4K 工程靠这个才能实时 |
+| 代理目录 | 代理文件所在目录，按文件名匹配：`<代理目录>/<源文件名>` |
 | 循环播放 | 播到结尾自动回头 |
 | 重新载入工程 / 从头播放 / 暂停继续 | 三个按钮，改完工程不用重启 OBS |
+
+## 代理剪辑模式（1.2.0 起）
+
+4K/高码率工程在平板上软解一帧要 **6.64 秒**（3840×2160 单帧，aarch64 无可用硬解），
+OBS 要 30/60 fps，源永远等不到第一帧 → 黑屏无声。代理模式把解码换成 720p 小文件，
+显示尺寸不变，只牺牲清晰度换取实时。
+
+**生代理：**
+
+```bash
+scripts/make-proxy.sh "<素材目录>" "<代理目录>" 720 1
+#  素材目录  原素材所在目录
+#  代理目录  默认 <素材目录>/proxy
+#  高度      默认 720
+#  并发      默认 1（平板内存紧，别开大）
+```
+
+素材 774MB、16 个 4K 文件的工程，720p 代理约 100MB 左右，全流程本地转。
+
+**启用：** OBS 源属性勾「使用代理剪辑模式」→ 代理目录填 `<素材目录>/proxy`（或工程同目录的 `proxy`）。
+日志会打一行 `[prproj] 代理剪辑：命中 N/M`，M 是视频层数；命中数少于 M 说明有素材没生成代理，
+那几层还是走原文件。找不到代理的层自动回退原素材，不会变黑。
+
+**匹配规则**（按优先级）：`<代理目录>/<源文件名>` → 同主名换 `.mp4/.mov/.mkv/.webm/.m4v` → 原素材。
+
+**注意**：代理必须和源**等时长、等帧率**（`make-proxy.sh` 用 `-fps_mode passthrough` 保证），
+否则 seek 时间对不上，画面会错位。音频不走代理，混音仍用原素材，音质不受影响。
+
+CLI 对应参数：`--proxy DIR`。
 
 ## 命令行校验（不装 OBS 也能用）
 
@@ -99,6 +130,7 @@ cd APOE-1.1.0-linux-x86_64 && ./install.sh
 ./prproj_render 工程.prproj -t 3.2 -o out.png         # 合成某一刻，肉眼比对
 ./prproj_render 工程.prproj --audio out.wav           # 只导混音
 ./prproj_render 工程.prproj -t 0 --all -o frames/     # 逐帧导出序列
+./prproj_render 工程.prproj -t 3.2 --proxy ./proxy -o out.png  # 走代理解码
 ```
 
 `--state` 是最直接的验关键帧手段：它把位置、缩放、旋转、锚点、不透明度、当前源时间

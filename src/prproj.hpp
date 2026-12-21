@@ -138,6 +138,8 @@ struct Options {
     std::string media_root;
     // 显式映射：basename（小写）→ 本机绝对路径
     std::vector<std::pair<std::string, std::string>> media_map;
+    // 代理剪辑目录：解码时优先用这里的同名文件（空 = 关闭）
+    std::string proxy_dir;
     // 遇到找不到的素材是否继续（默认继续，记 warning）
     bool tolerant = true;
     bool verbose = false;

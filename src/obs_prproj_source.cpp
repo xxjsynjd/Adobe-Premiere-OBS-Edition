@@ -91,6 +91,8 @@ struct PrSource {
     std::string warnings_joined;
 
     std::string project_path, media_root, canvas_str;
+    std::string proxy_dir;      // 代理剪辑目录
+    bool use_proxy = false;     // 代理剪辑开关
     bool loop = true;
 
     int canvas_w = 1920, canvas_h = 1080;
@@ -231,6 +233,18 @@ static void do_load(PrSource *s) {
         return;
     }
 
+    if (s->use_proxy) {
+        int hit = 0, total = 0;
+        for (const pr::Clip &c : s->tl.clips) {
+            if (c.is_text || c.local_path.empty())
+                continue;
+            ++total;
+            if (pr::media_for(c, s->proxy_dir) != c.local_path)
+                ++hit;
+        }
+        blog(LOG_INFO, "[prproj] 代理剪辑：命中 %d/%d（目录: %s）", hit, total, s->proxy_dir.c_str());
+    }
+
     s->canvas_w = s->tl.width;
     s->canvas_h = s->tl.height;
     int cw = 0, ch = 0;
@@ -309,7 +323,7 @@ static void sync_layers(PrSource *s) {
 
         pr::Placement pl = pr::placement_of(c, s->canvas_w, s->canvas_h, s->tl.width, s->tl.height);
         pr::LayerOpts lo;
-        lo.file = c.local_path;
+        lo.file = pr::media_for(c, s->use_proxy ? s->proxy_dir : "");
         lo.in_sec = pr::source_time_at(c, t);
         lo.dur_sec = c.end - t;
         lo.out_w = pl.scale_w;
@@ -385,7 +399,7 @@ static void grab_dynamic_layer(PrSource *s, VideoLayer *l) {
     pr::ClipState st = pr::state_at(c, s->pos);
     pr::Placement pl = pr::placement_of(c, st, s->canvas_w, s->canvas_h, s->tl.width, s->tl.height);
     pr::LayerOpts lo;
-    lo.file = c.local_path;
+    lo.file = pr::media_for(c, s->use_proxy ? s->proxy_dir : "");
     lo.in_sec = pr::source_time_at(c, s->pos);
     lo.dur_sec = 0.03;
     lo.out_w = pl.scale_w;
@@ -481,15 +495,21 @@ static void pr_update(void *data, obs_data_t *settings) {
     const char *root = obs_data_get_string(settings, "media_root");
     const char *canvas = obs_data_get_string(settings, "canvas");
     bool loop = obs_data_get_bool(settings, "loop");
+    bool use_proxy = obs_data_get_bool(settings, "use_proxy");
+    const char *proxy = obs_data_get_string(settings, "proxy_dir");
 
     std::string np = path ? path : "";
     std::string nr = root ? root : "";
     std::string nc = canvas ? canvas : "";
+    std::string npx = proxy ? proxy : "";
 
-    bool changed = (np != s->project_path) || (nr != s->media_root) || (nc != s->canvas_str);
+    bool changed = (np != s->project_path) || (nr != s->media_root) || (nc != s->canvas_str) ||
+                   (use_proxy != s->use_proxy) || (npx != s->proxy_dir);
     s->project_path = np;
     s->media_root = nr;
     s->canvas_str = nc;
+    s->use_proxy = use_proxy;
+    s->proxy_dir = npx;
     s->loop = loop;
 
     if (changed || !s->loaded)
@@ -616,6 +636,10 @@ static obs_properties_t *pr_properties(void *data) {
     obs_properties_add_path(p, "project", "工程文件 (.prproj)", OBS_PATH_FILE,
                             "Premiere 工程 (*.prproj)", nullptr);
     obs_properties_add_path(p, "media_root", "素材根目录（找不到素材时来这里按文件名找）",
+                            OBS_PATH_DIRECTORY, nullptr, nullptr);
+    obs_properties_add_bool(p, "use_proxy",
+                            "使用代理剪辑模式（4K/高码率工程：解码走 720p 代理，画面会软但能实时）");
+    obs_properties_add_path(p, "proxy_dir", "代理目录（放与素材同名的代理文件，按文件名匹配）",
                             OBS_PATH_DIRECTORY, nullptr, nullptr);
     obs_properties_add_text(p, "canvas", "输出画布（留空 = 用工程画布，例如 1920x1080）",
                             OBS_TEXT_DEFAULT);
