@@ -2,7 +2,7 @@ APOE —— Adobe Premiere OBS Edition（Linux x86_64）
 ==================================================
 
 安装
-  1) 解压：tar xzf APOE-1.0.0-linux-x86_64.tar.gz
+  1) 解压：tar xzf APOE-1.1.0-linux-x86_64.tar.gz
   2) 进目录执行：./install.sh
      （或手动把 obs-prproj-source/ 整个拷到 <OBS安装目录>/plugins/ 下）
   3) 重启 OBS

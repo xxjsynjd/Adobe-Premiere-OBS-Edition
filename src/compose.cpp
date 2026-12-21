@@ -15,7 +15,8 @@ static int even_floor(double v) {
     return std::max(2, n);
 }
 
-Placement placement_of(const Clip &c, int canvas_w, int canvas_h, int proj_w, int proj_h) {
+Placement placement_of(const Clip &c, const ClipState &st, int canvas_w, int canvas_h, int proj_w,
+                       int proj_h) {
     Placement p;
     double ratio_x = proj_w > 0 ? (double)canvas_w / proj_w : 1.0;
     double ratio_y = proj_h > 0 ? (double)canvas_h / proj_h : 1.0;
@@ -23,27 +24,27 @@ Placement placement_of(const Clip &c, int canvas_w, int canvas_h, int proj_w, in
     double src_w = c.source_w > 0 ? c.source_w : canvas_w;
     double src_h = c.source_h > 0 ? c.source_h : canvas_h;
 
-    double scale_x = c.uniform ? c.scale : c.scale_w;
+    double scale_x = c.uniform ? st.scale : st.scale_w;
     double w = src_w * (scale_x / 100.0) * ratio_x;
-    double h = src_h * (c.scale / 100.0) * ratio_y;
+    double h = src_h * (st.scale / 100.0) * ratio_y;
 
-    double cx = c.pos_x * canvas_w;
-    double cy = c.pos_y * canvas_h;
+    double cx = st.pos_x * canvas_w;
+    double cy = st.pos_y * canvas_h;
 
     double rw = w, rh = h, ox = 0, oy = 0;
-    if (std::fabs(c.rotation) > 1e-6) {
-        double a = c.rotation * M_PI / 180.0;
+    if (std::fabs(st.rotation) > 1e-6) {
+        double a = st.rotation * M_PI / 180.0;
         rw = std::fabs(w * std::cos(a)) + std::fabs(h * std::sin(a));
         rh = std::fabs(w * std::sin(a)) + std::fabs(h * std::cos(a));
-        double dx0 = (c.anchor_x - 0.5) * w;
-        double dy0 = (c.anchor_y - 0.5) * h;
+        double dx0 = (st.anchor_x - 0.5) * w;
+        double dy0 = (st.anchor_y - 0.5) * h;
         double dx = dx0 * std::cos(a) - dy0 * std::sin(a);
         double dy = dx0 * std::sin(a) + dy0 * std::cos(a);
         ox = cx - (rw / 2.0 + dx);
         oy = cy - (rh / 2.0 + dy);
     } else {
-        ox = cx - c.anchor_x * w;
-        oy = cy - c.anchor_y * h;
+        ox = cx - st.anchor_x * w;
+        oy = cy - st.anchor_y * h;
     }
 
     p.scale_w = even_floor(w);
@@ -53,6 +54,10 @@ Placement placement_of(const Clip &c, int canvas_w, int canvas_h, int proj_w, in
     p.ox = (int)lround(ox);
     p.oy = (int)lround(oy);
     return p;
+}
+
+Placement placement_of(const Clip &c, int canvas_w, int canvas_h, int proj_w, int proj_h) {
+    return placement_of(c, state_at(c, c.start), canvas_w, canvas_h, proj_w, proj_h);
 }
 
 std::vector<const Clip *> clips_at(const Timeline &tl, double t) {
@@ -114,17 +119,18 @@ bool compose_frame(const Timeline &tl, double t, const ComposeOpts &opt, std::ve
 
     int drawn = 0;
     for (const Clip *c : layers) {
-        Placement pl = placement_of(*c, cw, ch, tl.width, tl.height);
+        ClipState st = state_at(*c, t);
+        Placement pl = placement_of(*c, st, cw, ch, tl.width, tl.height);
         LayerOpts lo;
         lo.file = c->local_path;
-        lo.in_sec = c->in_point + (t - c->start);
+        lo.in_sec = source_time_at(*c, t);
         lo.dur_sec = 0.03;
         lo.out_w = pl.scale_w;
         lo.out_h = pl.scale_h;
         lo.box_w = pl.box_w;
         lo.box_h = pl.box_h;
-        lo.rotation = c->rotation;
-        lo.opacity = c->opacity;
+        lo.rotation = st.rotation;
+        lo.opacity = st.opacity;
         lo.still = c->is_still;
         lo.fps = tl.fps;
 

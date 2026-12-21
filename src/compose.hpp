@@ -20,6 +20,11 @@ struct Placement {
     int ox = 0, oy = 0;            // 包围盒左上角在画布上的坐标
 };
 
+// 用"某一时刻的求值结果"算落位（关键帧动画走这个）
+Placement placement_of(const Clip &c, const ClipState &st, int canvas_w, int canvas_h, int proj_w,
+                       int proj_h);
+
+// 用片段起始时刻的状态算落位（静态片段 / 列表输出）
 Placement placement_of(const Clip &c, int canvas_w, int canvas_h, int proj_w, int proj_h);
 
 struct ComposeOpts {

@@ -17,6 +17,36 @@ namespace pr {
 
 constexpr double TICKS = 254016000000.0;
 
+// ───────────────────────── 关键帧 ─────────────────────────
+// 一个关键帧：t 是**片段内相对时间**（秒），v/v2 是值（标量只用 v，点参数用 v+v2）。
+// hold=true 表示该关键帧到下一个关键帧之间保持不动（PR 的"定格"插值）。
+struct Key {
+    double t = 0;
+    double v = 0, v2 = 0;
+    bool hold = false;
+};
+
+// 一条参数曲线：key 按 t 升序；空 = 没有关键帧，用静态值
+struct Anim {
+    std::vector<Key> keys;
+
+    bool empty() const { return keys.empty(); }
+    size_t size() const { return keys.size(); }
+    // 标量插值；空曲线返回 dflt
+    double scalar(double rel_t, double dflt) const;
+    // 点 / 成对分量插值
+    void pair(double rel_t, double &a, double &b, double da, double db) const;
+};
+
+// 某个时刻的合成状态（Motion + Opacity 求值结果）
+struct ClipState {
+    double pos_x = 0.5, pos_y = 0.5;
+    double scale = 100.0, scale_w = 100.0;
+    double rotation = 0.0;
+    double anchor_x = 0.5, anchor_y = 0.5;
+    double opacity = 100.0;
+};
+
 struct Clip {
     int track = 0;          // 0 = V1 = 最底层
     double start = 0;       // 时间轴上的出现区间（秒）
@@ -28,13 +58,20 @@ struct Clip {
 
     int source_w = 0, source_h = 0;
 
-    // Motion
+    // Motion（静态值 = 没有关键帧时的兜底）
     double pos_x = 0.5, pos_y = 0.5;
     double scale = 100.0, scale_w = 100.0;
     bool uniform = true;
     double rotation = 0.0;
     double anchor_x = 0.5, anchor_y = 0.5;
     double opacity = 100.0;
+
+    // 关键帧曲线（非空即接管对应静态值）
+    Anim anim_pos, anim_scale, anim_scale_w, anim_rotation, anim_anchor, anim_opacity;
+
+    // 时间重映射：key.t = 片段内相对时间，key.v = 该时刻要取的**素材内时间**（秒）
+    Anim time_map;
+    double speed = 100.0;   // PR 的 Speed（百分比），无 time_map 时生效
 
     bool is_text = false;
     bool is_still = false;
@@ -44,8 +81,29 @@ struct Clip {
     std::string name() const { return base_name(local_path.empty() ? raw_path : local_path); }
     bool usable() const { return is_text || !local_path.empty(); }
 
+    bool has_time_remap() const { return time_map.size() >= 1; }
+    bool has_speed() const { return speed > 100.01 || speed < 99.99; }
+    // 有任何逐帧变化的参数？（决定用流式解码还是逐帧抓取）
+    // 注意：只有 1 个关键帧等于静态值，不算动画
+    bool animated() const {
+        auto multi = [](const Anim &a) { return a.size() >= 2; };
+        return multi(anim_pos) || multi(anim_scale) || multi(anim_scale_w) || multi(anim_rotation) ||
+               multi(anim_anchor) || multi(anim_opacity) || time_map.size() >= 2 || has_speed();
+    }
+    int keyframe_count() const {
+        auto multi = [](const Anim &a) { return a.size() >= 2 ? (int)a.size() : 0; };
+        return multi(anim_pos) + multi(anim_scale) + multi(anim_scale_w) + multi(anim_rotation) +
+               multi(anim_anchor) + multi(anim_opacity) + multi(time_map);
+    }
+
     static std::string base_name(const std::string &p);
 };
+
+// 求 t（时间轴绝对秒）时刻的 Motion/Opacity
+ClipState state_at(const Clip &c, double t);
+
+// 求 t（时间轴绝对秒）时刻应该取素材的哪一秒（含时间重映射 / 变速）
+double source_time_at(const Clip &c, double t);
 
 struct AudioClip {
     int track = 0;          // 0 = A1

@@ -38,13 +38,20 @@ constexpr int AUDIO_RATE = 48000;
 constexpr int AUDIO_CH = 2;
 
 // ───────────────────────── 视频层 ─────────────────────────
+// 两种工作方式：
+//   * 静态层 —— 一次起一个 -re 流式解码器，按墙钟吐帧（开销小）
+//   * 动画层 —— 每帧按当前时刻的关键帧求值后抓一张（位置/缩放/旋转/透明度/时间重映射
+//                都会逐帧变，流式解码器跟不了），纹理尺寸变了就重建纹理
 struct VideoLayer {
     int clip_idx = -1;
     pr::LayerDecoder dec;
     gs_texture_t *tex = nullptr;
+    int tex_w = 0, tex_h = 0;
     uint64_t last_seq = 0;
     pr::Placement pl;
     double start = 0, end = 0;
+    bool dynamic = false;
+    double last_grab = -1e9;
 };
 
 // ───────────────────────── 音频层 ─────────────────────────
@@ -303,7 +310,7 @@ static void sync_layers(PrSource *s) {
         pr::Placement pl = pr::placement_of(c, s->canvas_w, s->canvas_h, s->tl.width, s->tl.height);
         pr::LayerOpts lo;
         lo.file = c.local_path;
-        lo.in_sec = c.in_point + (t - c.start);
+        lo.in_sec = pr::source_time_at(c, t);
         lo.dur_sec = c.end - t;
         lo.out_w = pl.scale_w;
         lo.out_h = pl.scale_h;
@@ -319,6 +326,12 @@ static void sync_layers(PrSource *s) {
         layer->pl = pl;
         layer->start = c.start;
         layer->end = c.end;
+        layer->dynamic = c.animated();
+        if (layer->dynamic) {
+            // 动画层：不起流式解码器，交给 grab_dynamic_layer 每帧抓
+            s->vlayers.push_back(std::move(layer));
+            continue;
+        }
         if (!layer->dec.start(lo, true)) {
             blog(LOG_WARNING, "[prproj] 层启动失败 V%d %s: %s", c.track + 1, c.name().c_str(),
                  layer->dec.error().c_str());
@@ -344,18 +357,66 @@ static void sync_layers(PrSource *s) {
     });
 }
 
+// 纹理上传（尺寸变了就重建）
+static void upload_layer_texture(VideoLayer *l, pr::Frame &f) {
+    if (!l->tex || l->tex_w != f.w || l->tex_h != f.h) {
+        if (l->tex) {
+            gs_texture_destroy(l->tex);
+            l->tex = nullptr;
+        }
+        const uint8_t *ptr = f.rgba.data();
+        l->tex = gs_texture_create(f.w, f.h, GS_RGBA, 1, &ptr, 0);
+        l->tex_w = f.w;
+        l->tex_h = f.h;
+    } else {
+        gs_texture_set_image(l->tex, f.rgba.data(), f.w * 4, false);
+    }
+}
+
+// 动画层：按当前时刻求值 → 抓一帧 → 传纹理
+// （同步 fork 抓帧会占用 tick 时间，所以按工程帧率节流，且失败就保持上一帧）
+static void grab_dynamic_layer(PrSource *s, VideoLayer *l) {
+    const pr::Clip &c = s->tl.clips[l->clip_idx];
+    double now = (double)os_gettime_ns() / 1e9;
+    double interval = 1.0 / (s->fps > 0 ? s->fps : 30.0);
+    if (now - l->last_grab < interval * 0.85)
+        return;
+
+    pr::ClipState st = pr::state_at(c, s->pos);
+    pr::Placement pl = pr::placement_of(c, st, s->canvas_w, s->canvas_h, s->tl.width, s->tl.height);
+    pr::LayerOpts lo;
+    lo.file = c.local_path;
+    lo.in_sec = pr::source_time_at(c, s->pos);
+    lo.dur_sec = 0.03;
+    lo.out_w = pl.scale_w;
+    lo.out_h = pl.scale_h;
+    lo.box_w = pl.box_w;
+    lo.box_h = pl.box_h;
+    lo.rotation = st.rotation;
+    lo.opacity = st.opacity;
+    lo.still = c.is_still;
+    lo.fps = s->fps;
+
+    pr::Frame f;
+    std::string ferr;
+    if (!pr::grab_frame(lo, f, ferr))
+        return;
+    l->last_grab = now;
+    l->pl = pl;
+    upload_layer_texture(l, f);
+}
+
 // 取新帧 → 纹理
 static void pump_video(PrSource *s) {
     for (auto &l : s->vlayers) {
+        if (l->dynamic) {
+            grab_dynamic_layer(s, l.get());
+            continue;
+        }
         pr::Frame f;
         if (!l->dec.poll(l->last_seq, f))
             continue;
-        if (!l->tex) {
-            const uint8_t *ptr = f.rgba.data();
-            l->tex = gs_texture_create(f.w, f.h, GS_RGBA, 1, &ptr, 0);
-        } else {
-            gs_texture_set_image(l->tex, f.rgba.data(), f.w * 4, false);
-        }
+        upload_layer_texture(l.get(), f);
     }
 }
 
@@ -515,7 +576,20 @@ static void pr_render(void *data, gs_effect_t *effect) {
     for (auto &l : s->vlayers) {
         if (!l->tex)
             continue;
+        // 透明度动画/静态半透明：ffmpeg 那边已经把 alpha 写进 RGBA，
+        // 这里用 straight-alpha 混合，否则半透层会发灰
+        bool need_alpha = false;
+        if (l->clip_idx >= 0 && l->clip_idx < (int)s->tl.clips.size()) {
+            pr::ClipState st = pr::state_at(s->tl.clips[l->clip_idx], s->pos);
+            need_alpha = st.opacity < 99.9;
+        }
+        if (need_alpha) {
+            gs_blend_state_push();
+            gs_blend_function(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
+        }
         obs_source_draw(l->tex, l->pl.ox, l->pl.oy, 0, 0, false);
+        if (need_alpha)
+            gs_blend_state_pop();
     }
     UNUSED_PARAMETER(effect);
 }
@@ -578,11 +652,24 @@ static obs_properties_t *pr_properties(void *data) {
             msg = "错误：" + s->load_error;
         else if (!s->loaded)
             msg = "未载入";
-        else
+        else {
+            int anim = 0, kf = 0, remap = 0;
+            for (const auto &c : s->tl.clips) {
+                if (c.animated())
+                    ++anim;
+                kf += c.keyframe_count();
+                if (c.has_time_remap())
+                    ++remap;
+            }
             msg = "已载入：" + std::to_string((int)s->tl.clips.size()) + " 个片段，" +
                   std::to_string((int)s->tl.audio_clips.size()) + " 条音频，" +
-                  std::to_string((int)s->tl.duration) + " 秒" +
-                  (s->warnings_joined.empty() ? "" : " ｜ 注意：" + s->warnings_joined);
+                  std::to_string((int)s->tl.duration) + " 秒";
+            if (kf)
+                msg += "｜关键帧 " + std::to_string(kf) + " 个（" + std::to_string(anim) + " 个动画片段" +
+                       (remap ? "，含时间重映射 " + std::to_string(remap) : "") + "）";
+            if (!s->warnings_joined.empty())
+                msg += " ｜ 注意：" + s->warnings_joined;
+        }
         obs_properties_add_text(p, "status", msg.c_str(), OBS_TEXT_INFO);
     }
     return p;

@@ -18,7 +18,7 @@ if [[ -n "${2:-}" ]]; then SIMDE_INC="$2"
 elif [[ -d /usr/include/simde ]]; then SIMDE_INC=/usr/include
 elif [[ -d "$HOME/simde/simde" ]]; then SIMDE_INC="$HOME/simde"
 else SIMDE_INC=/usr/include; fi
-VER="1.0.0"
+VER="1.1.0"
 OUT="$ROOT/pkglinux/APOE-$VER-linux-x86_64"
 
 if [[ ! -f "$OBS_INC/obsconfig.h" ]]; then

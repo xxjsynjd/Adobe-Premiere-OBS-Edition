@@ -55,14 +55,29 @@ A1 440Hz / A2 880Hz。
 ./scripts/build-linux.sh /usr/include/obs /usr/include
 
 # 装进 OBS
-tar xzf APOE-1.0.0-linux-x86_64.tar.gz
-cd APOE-1.0.0-linux-x86_64 && ./install.sh
+tar xzf APOE-1.1.0-linux-x86_64.tar.gz
+cd APOE-1.1.0-linux-x86_64 && ./install.sh
 ```
 
 构建只需要 `g++ + zlib`：`.so` 里对 `libobs`/`gs_*` 的引用保持未定义，
 运行时由 OBS 自己的 `libobs.so` 解析（和希沃播放器插件同一套做法）。
 
 **运行期需要 `ffmpeg` 在 PATH 里**（解码走子进程，不链接 libav）。
+
+## 效果支持（1.1.0 起）
+
+| 效果 | 支持内容 |
+|---|---|
+| **运动 Motion** | 位置、缩放、等比/非等比宽高、旋转、锚点，**全部支持关键帧**，逐帧按时间插值 |
+| **不透明度 Opacity** | 静态值 + 关键帧淡入淡出；透明层走 straight-alpha 混合，不会发灰 |
+| **时间重映射 Time Remapping** | 关键帧式源时间映射（变速、定格、倒放都行），值写 tick 或秒都能认 |
+| **变速 Speed** | 没有重映射曲线时按 `Speed` 百分比线性缩放源时间 |
+
+关键帧插值支持**线性**与**定格（hold）**两种。每个参数的关键帧时间既接受时间轴绝对
+时间（新版 PR 的写法），也接受片段内相对时间（旧版/fixture 的写法），解析时自动判别。
+
+工程里只要有片段带关键帧或时间重映射，这一层就切到「逐帧求值 + 抓帧」通路；
+没有动画的层仍然走 `-re` 流式解码器，不额外吃性能。
 
 ## 用法
 
@@ -79,11 +94,15 @@ cd APOE-1.0.0-linux-x86_64 && ./install.sh
 ## 命令行校验（不装 OBS 也能用）
 
 ```bash
-./prproj_render 工程.prproj --list                    # 打印时间轴，看解析对不对
+./prproj_render 工程.prproj --list                    # 打印时间轴 + 关键帧/重映射统计
+./prproj_render 工程.prproj --state 3.2              # 打印该时刻每层的动画求值结果
 ./prproj_render 工程.prproj -t 3.2 -o out.png         # 合成某一刻，肉眼比对
 ./prproj_render 工程.prproj --audio out.wav           # 只导混音
 ./prproj_render 工程.prproj -t 0 --all -o frames/     # 逐帧导出序列
 ```
+
+`--state` 是最直接的验关键帧手段：它把位置、缩放、旋转、锚点、不透明度、当前源时间
+一起打出来，和 PR 里读到的数值对照即可，不用看画面猜。
 
 `--list` 的输出格式和 Python 版日志一致（`V1 名字 start→end 入点 WxH @ (x,y)`），
 方便和原导出器对照。
@@ -96,13 +115,13 @@ cd APOE-1.0.0-linux-x86_64 && ./install.sh
    两次。这里 scale 到旋转前尺寸，包围盒交给 `rotate` 滤镜自己长出来，再强制对齐到算好的
    偶数值（保证 rawvideo 帧长可预测）。
 
-## 不处理的（和 APPE 一致）
+## 不处理的
 
 - 转场：一律硬切（`TransitionKey` 未解析）
-- 速度 / 时间重映射
-- 关键帧动画：只取 0 秒的值（`StartKeyframe`）
+- 关键帧的**贝塞尔/缓动手柄**：按线性插值近似（数值单调性一致，加速度曲线不还原）
 - 文字层（`AE.ADBE Text`）：跳过，载入时在日志和属性里提示数量
 - 音频轨道自带的音量包络
+- 时间重映射与音频变速：音频仍按原速播，只改画面取帧（PR 的音频也会被拉伸，这里没做）
 
 ## 已知限制
 

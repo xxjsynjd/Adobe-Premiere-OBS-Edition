@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
     std::string proj = argv[1];
     bool list_only = false, verbose = false, all = false;
     std::string out_png, audio_out;
-    double t = -1;
+    double t = -1, state_t = -1;
     int cw = 0, ch = 0;
     pr::Options opt;
 
@@ -50,6 +50,8 @@ int main(int argc, char **argv) {
             audio_out = argv[++i];
         else if (a == "--all")
             all = true;
+        else if (a == "--state" && i + 1 < argc)
+            state_t = atof(argv[++i]);
         else if (a == "-t" && i + 1 < argc)
             t = atof(argv[++i]);
         else if (a == "-o" && i + 1 < argc)
@@ -105,6 +107,25 @@ int main(int argc, char **argv) {
         return 0;
     }
 
+    // --state t：打印该时刻每一层的动画求值结果（验证关键帧/重映射用）
+    if (state_t >= 0) {
+        printf("=== t = %.3fs 的层级状态 ===\n", state_t);
+        int n = 0;
+        for (const auto &c : tl.clips) {
+            if (state_t < c.start || state_t >= c.end)
+                continue;
+            pr::ClipState st = pr::state_at(c, state_t);
+            double src = pr::source_time_at(c, state_t);
+            printf("V%d %-24s 位置 %.4f:%.4f  缩放 %.2f%%  旋转 %.2f°  锚点 %.2f:%.2f  不透明度 %.1f%%  源时间 %.4fs\n",
+                   c.track + 1, c.name().c_str(), st.pos_x, st.pos_y, st.scale, st.rotation, st.anchor_x,
+                   st.anchor_y, st.opacity, src);
+            ++n;
+        }
+        if (!n)
+            printf("（该时刻没有片段）\n");
+        return 0;
+    }
+
     if (list_only || (t < 0 && !all)) {
         for (const auto &c : tl.clips) {
             pr::Placement pl = pr::placement_of(c, cw > 0 ? cw : tl.width, ch > 0 ? ch : tl.height, tl.width,
@@ -112,6 +133,12 @@ int main(int argc, char **argv) {
             printf("V%d %-28s %6.2f→%6.2fs  入点%6.2f  %dx%d→%dx%d @ (%d,%d)%s%s\n", c.track + 1,
                    c.name().c_str(), c.start, c.end, c.in_point, c.source_w, c.source_h, pl.box_w, pl.box_h,
                    pl.ox, pl.oy, c.is_text ? " [文字]" : "", c.local_path.empty() ? " [缺素材]" : "");
+            if (c.keyframe_count())
+                printf("     ↳ 关键帧动画：%d 个关键帧\n", c.keyframe_count());
+            if (c.has_time_remap())
+                printf("     ↳ 时间重映射 %d 个关键帧\n", (int)c.time_map.size());
+            if (c.has_speed())
+                printf("     ↳ 变速 %.2f%%\n", c.speed);
         }
         for (const auto &a : tl.audio_clips)
             printf("A%d %-28s %6.2f→%6.2fs  入点%6.2f%s%s\n", a.track + 1, a.name().c_str(), a.start, a.end,
