@@ -18,7 +18,24 @@ import subprocess
 import sys
 
 TICKS = 254016000000
-FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+
+# 时间码字体：找不到就不加 drawtext，工程结构照旧（--state 不需要素材）
+_FONT_CANDIDATES = [
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/data/data/com.termux/files/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/system/fonts/Roboto-Bold.ttf",
+]
+
+
+def find_font():
+    for p in _FONT_CANDIDATES:
+        if os.path.exists(p):
+            return p
+    return None
+
+
+FONT = find_font()
 
 
 def tick(sec):
@@ -30,14 +47,22 @@ def sh(cmd):
 
 
 def make_media(out_dir):
+    """有 ffmpeg 就生成带时间码的素材；没有就跳过（求值验证不依赖素材文件）。"""
     mp4 = os.path.join(out_dir, "anim.mp4")
     if os.path.exists(mp4):
         return mp4
-    vf = ("drawtext=fontfile=%s:text='%%{pts\\:hms}':fontsize=44:fontcolor=white:"
-          "box=1:boxcolor=black@0.65:x=24:y=24" % FONT)
-    sh(["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=6",
-        "-vf", vf, "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", mp4])
-    return mp4
+    try:
+        cmd = ["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=30:d=6"]
+        if FONT:
+            cmd += ["-vf",
+                    "drawtext=fontfile=%s:text='%%{pts\\:hms}':fontsize=44:fontcolor=white:"
+                    "box=1:boxcolor=black@0.65:x=24:y=24" % FONT]
+        cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "20", mp4]
+        sh(cmd)
+        return mp4
+    except (OSError, subprocess.CalledProcessError) as e:
+        print("跳过素材生成（%s），只输出工程文件" % type(e).__name__)
+        return None
 
 
 def kf(when_sec, value):
