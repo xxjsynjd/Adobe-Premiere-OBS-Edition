@@ -57,6 +57,12 @@ struct VideoLayer {
     bool dynamic = false;
     double last_grab = -1e9;
 
+    // 待上传的帧：tick 只写这里，纹理创建/更新一律放在 render 里做
+    // （gs_texture_create 必须在 graphics 上下文内，tick 里建出来的纹理是空壳）
+    pr::Frame pend;
+    pr::Placement pend_pl;
+    bool has_pend = false;
+
     // ── 异步抓帧（动画层）──
     // tick 只投「要哪一刻」，解码交给 worker；出帧时若播放位置已跑远就丢弃。
     // 这样音频永远不停，画面该卡就卡 —— Kdenlive/MLT 的做法：音频是主时钟，视频尽力而为。
@@ -426,6 +432,7 @@ static void sync_layers(PrSource *s) {
 
 // 纹理上传（尺寸变了就重建）
 static void upload_layer_texture(VideoLayer *l, pr::Frame &f) {
+    // 只在 pr_render 里调用：那里本来就在 graphics 上下文中
     if (!l->tex || l->tex_w != f.w || l->tex_h != f.h) {
         if (l->tex) {
             gs_texture_destroy(l->tex);
@@ -545,8 +552,9 @@ static void pump_video(PrSource *s) {
                 }
             }
             if (got) {
-                l->pl = pl;
-                upload_layer_texture(l.get(), f);
+                l->pend = std::move(f);
+                l->pend_pl = pl;
+                l->has_pend = true;
             }
             request_dynamic_layer(s, l.get());
             continue;
@@ -554,7 +562,9 @@ static void pump_video(PrSource *s) {
         pr::Frame f;
         if (!l->dec.poll(l->last_seq, f))
             continue;
-        upload_layer_texture(l.get(), f);
+        l->pend = std::move(f);
+        l->pend_pl = l->pl;
+        l->has_pend = true;
     }
 }
 
@@ -692,6 +702,7 @@ static void pr_tick(void *data, float seconds) {
     }
 
     sync_layers(s);
+
     // 音频先走：它是主时钟。视频再慢（4K 硬解不动的场景）也只影响画面，不影响声音
     if (s->playing)
         pump_audio_mix(s, dt);
@@ -719,6 +730,12 @@ static void pr_render(void *data, gs_effect_t *effect) {
         return;
 
     for (auto &l : s->vlayers) {
+        // 纹理上传放在这里：render 有 graphics 上下文，纹理才真正生效
+        if (l->has_pend) {
+            l->pl = l->pend_pl;
+            upload_layer_texture(l.get(), l->pend);
+            l->has_pend = false;
+        }
         if (!l->tex)
             continue;
         // 透明度动画/静态半透明：ffmpeg 那边已经把 alpha 写进 RGBA，
@@ -732,7 +749,17 @@ static void pr_render(void *data, gs_effect_t *effect) {
             gs_blend_state_push();
             gs_blend_function(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
         }
-        obs_source_draw(l->tex, l->pl.ox, l->pl.oy, 0, 0, false);
+        // 用 base effect 手动画（obs_source_draw 在这个 build 上不出图）
+        gs_effect_t *de = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+        gs_eparam_t *imgp = de ? gs_effect_get_param_by_name(de, "image") : nullptr;
+        if (de && imgp) {
+            gs_effect_set_texture(imgp, l->tex);
+            gs_matrix_push();
+            gs_matrix_translate3f((float)l->pl.ox, (float)l->pl.oy, 0.0f);
+            while (gs_effect_loop(de, "Draw"))
+                gs_draw_sprite(l->tex, 0, (uint32_t)l->tex_w, (uint32_t)l->tex_h);
+            gs_matrix_pop();
+        }
         if (need_alpha)
             gs_blend_state_pop();
     }
