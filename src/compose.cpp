@@ -6,6 +6,8 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
+#include <sys/stat.h>
 #include <unistd.h>
 
 namespace pr {
@@ -112,9 +114,14 @@ std::string media_for(const Clip &c, const std::string &proxy_dir) {
     size_t sp = p.find_last_of("/\\");
     std::string name = (sp == std::string::npos) ? p : p.substr(sp + 1);
 
+    auto readable = [](const std::string &f) {
+        struct stat st{};
+        return stat(f.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+    };
+
     // 1) 同名文件
     std::string same = join(proxy_dir, name);
-    if (access(same.c_str(), R_OK) == 0)
+    if (readable(same))
         return same;
 
     // 2) 同主名、换容器（代理常被转成别的扩展名）
@@ -122,7 +129,7 @@ std::string media_for(const Clip &c, const std::string &proxy_dir) {
     std::string stem = (dot == std::string::npos) ? name : name.substr(0, dot);
     for (const char *ext : {".mp4", ".mov", ".mkv", ".webm", ".m4v"}) {
         std::string alt = join(proxy_dir, stem + ext);
-        if (access(alt.c_str(), R_OK) == 0)
+        if (readable(alt))
             return alt;
     }
 
@@ -157,6 +164,9 @@ bool compose_frame(const Timeline &tl, double t, const ComposeOpts &opt, std::ve
         Placement pl = placement_of(*c, st, cw, ch, tl.width, tl.height);
         LayerOpts lo;
         lo.file = media_for(*c, opt.proxy_dir);
+        if (opt.verbose)
+            fprintf(stderr, "  [层] V%d %s ← %s\n", c->track + 1, c->name().c_str(),
+                    lo.file.c_str());
         lo.in_sec = source_time_at(*c, t);
         lo.dur_sec = 0.03;
         lo.out_w = pl.scale_w;
@@ -170,7 +180,17 @@ bool compose_frame(const Timeline &tl, double t, const ComposeOpts &opt, std::ve
 
         Frame f;
         std::string ferr;
-        if (!grab_frame(lo, f, ferr)) {
+        struct timespec tb {};
+        clock_gettime(CLOCK_MONOTONIC, &tb);
+        bool ok_frame = grab_frame(lo, f, ferr);
+        if (opt.verbose) {
+            struct timespec te {};
+            clock_gettime(CLOCK_MONOTONIC, &te);
+            double ms = (te.tv_sec - tb.tv_sec) * 1000.0 + (te.tv_nsec - tb.tv_nsec) / 1e6;
+            fprintf(stderr, "        %.0f ms  →  %dx%d  (box %dx%d @ %d,%d)\n", ms, f.w, f.h, lo.box_w,
+                    lo.box_h, pl.ox, pl.oy);
+        }
+        if (!ok_frame) {
             if (opt.verbose)
                 fprintf(stderr, "  [跳过] V%d %s: %s\n", c->track + 1, c->name().c_str(), ferr.c_str());
             continue;

@@ -16,6 +16,10 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <thread>
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -52,6 +56,48 @@ struct VideoLayer {
     double start = 0, end = 0;
     bool dynamic = false;
     double last_grab = -1e9;
+
+    // ── 异步抓帧（动画层）──
+    // tick 只投「要哪一刻」，解码交给 worker；出帧时若播放位置已跑远就丢弃。
+    // 这样音频永远不停，画面该卡就卡 —— Kdenlive/MLT 的做法：音频是主时钟，视频尽力而为。
+    std::thread worker;
+    std::mutex slot_mu;
+    std::condition_variable slot_cv;
+    bool has_req = false;
+    pr::LayerOpts req;
+    double req_t = 0;
+    pr::Placement req_pl;
+    bool has_out = false;
+    pr::Frame out_frame;
+    double out_t = 0;
+    pr::Placement out_pl;
+    std::atomic<bool> quit{false};
+    std::atomic<double> pos_hint{0.0};
+    std::atomic<double> last_ms{0.0};
+};
+
+static void vlayer_worker(VideoLayer *l);  // 前向声明：动态层创建时就要起线程
+
+// 全局解码闸门：4K 工程 16 层同时解会把 CPU 吃干净，音频子进程抢不到时间片就断续。
+// 限住并发，宁可画面更卡，也要让音频线程有饭吃。
+constexpr int MAX_CONCURRENT_DECODE = 3;
+std::mutex g_dec_mu;
+std::condition_variable g_dec_cv;
+int g_dec_running = 0;
+
+struct DecodeSlot {
+    DecodeSlot() {
+        std::unique_lock<std::mutex> lk(g_dec_mu);
+        g_dec_cv.wait(lk, [] { return g_dec_running < MAX_CONCURRENT_DECODE; });
+        ++g_dec_running;
+    }
+    ~DecodeSlot() {
+        {
+            std::lock_guard<std::mutex> lk(g_dec_mu);
+            --g_dec_running;
+        }
+        g_dec_cv.notify_one();
+    }
 };
 
 // ───────────────────────── 音频层 ─────────────────────────
@@ -112,6 +158,11 @@ struct PrSource {
 // ───────────────────────── 工具 ─────────────────────────
 static void destroy_video_layers(PrSource *s) {
     for (auto &l : s->vlayers) {
+        if (l->worker.joinable()) {
+            l->quit.store(true);
+            l->slot_cv.notify_all();
+            l->worker.join();
+        }
         l->dec.stop();
         if (l->tex) {
             gs_texture_destroy(l->tex);
@@ -342,8 +393,10 @@ static void sync_layers(PrSource *s) {
         layer->end = c.end;
         layer->dynamic = c.animated();
         if (layer->dynamic) {
-            // 动画层：不起流式解码器，交给 grab_dynamic_layer 每帧抓
+            // 动画层：起一个解码 worker，tick 只投请求（4K 一帧要好几秒，绝不能占着 tick）
+            VideoLayer *raw = layer.get();
             s->vlayers.push_back(std::move(layer));
+            raw->worker = std::thread(vlayer_worker, raw);
             continue;
         }
         if (!layer->dec.start(lo, true)) {
@@ -389,13 +442,66 @@ static void upload_layer_texture(VideoLayer *l, pr::Frame &f) {
 
 // 动画层：按当前时刻求值 → 抓一帧 → 传纹理
 // （同步 fork 抓帧会占用 tick 时间，所以按工程帧率节流，且失败就保持上一帧）
-static void grab_dynamic_layer(PrSource *s, VideoLayer *l) {
-    const pr::Clip &c = s->tl.clips[l->clip_idx];
+// worker：动画层的解码线程。只在拿到请求时干活，出帧落后就丢
+static void vlayer_worker(VideoLayer *l) {
+    for (;;) {
+        pr::LayerOpts lo;
+        double rt;
+        pr::Placement pl;
+        {
+            std::unique_lock<std::mutex> lk(l->slot_mu);
+            l->slot_cv.wait_for(lk, std::chrono::milliseconds(50),
+                                [l] { return l->has_req || l->quit.load(); });
+            if (l->quit.load())
+                return;
+            if (!l->has_req)
+                continue;
+            lo = l->req;
+            rt = l->req_t;
+            pl = l->req_pl;
+            l->has_req = false;
+        }
+
+        double t0 = (double)os_gettime_ns() / 1e9;
+        pr::Frame f;
+        std::string err;
+        bool ok;
+        {
+            DecodeSlot slot;  // 限并发，把 CPU 留给音频
+            ok = pr::grab_frame(lo, f, err);
+        }
+        l->last_ms.store(((double)os_gettime_ns() / 1e9 - t0) * 1000.0);
+        if (!ok || f.rgba.empty())
+            continue;
+
+        // 音频是主时钟：解出来时播放位置早就跑远了，这帧直接作废（画面就卡在那，
+        // 而不是把 6 秒前的旧帧补上去追）
+        if (l->pos_hint.load() - rt > 0.35)
+            continue;
+
+        std::lock_guard<std::mutex> lk(l->slot_mu);
+        l->out_frame = std::move(f);
+        l->out_t = rt;
+        l->out_pl = pl;
+        l->has_out = true;
+    }
+}
+
+// tick 侧：只算参数、投请求，不碰解码
+static void request_dynamic_layer(PrSource *s, VideoLayer *l) {
+    l->pos_hint.store(s->pos);
+
     double now = (double)os_gettime_ns() / 1e9;
     double interval = 1.0 / (s->fps > 0 ? s->fps : 30.0);
     if (now - l->last_grab < interval * 0.85)
         return;
+    {
+        std::lock_guard<std::mutex> lk(l->slot_mu);
+        if (l->has_req)
+            return;  // 上一张还没解完，不堆请求
+    }
 
+    const pr::Clip &c = s->tl.clips[l->clip_idx];
     pr::ClipState st = pr::state_at(c, s->pos);
     pr::Placement pl = pr::placement_of(c, st, s->canvas_w, s->canvas_h, s->tl.width, s->tl.height);
     pr::LayerOpts lo;
@@ -411,20 +517,38 @@ static void grab_dynamic_layer(PrSource *s, VideoLayer *l) {
     lo.still = c.is_still;
     lo.fps = s->fps;
 
-    pr::Frame f;
-    std::string ferr;
-    if (!pr::grab_frame(lo, f, ferr))
-        return;
+    {
+        std::lock_guard<std::mutex> lk(l->slot_mu);
+        l->req = lo;
+        l->req_t = s->pos;
+        l->req_pl = pl;
+        l->has_req = true;
+    }
     l->last_grab = now;
-    l->pl = pl;
-    upload_layer_texture(l, f);
+    l->slot_cv.notify_one();
 }
 
 // 取新帧 → 纹理
 static void pump_video(PrSource *s) {
     for (auto &l : s->vlayers) {
         if (l->dynamic) {
-            grab_dynamic_layer(s, l.get());
+            pr::Frame f;
+            pr::Placement pl;
+            bool got = false;
+            {
+                std::lock_guard<std::mutex> lk(l->slot_mu);
+                if (l->has_out) {
+                    f = std::move(l->out_frame);
+                    pl = l->out_pl;
+                    l->has_out = false;
+                    got = true;
+                }
+            }
+            if (got) {
+                l->pl = pl;
+                upload_layer_texture(l.get(), f);
+            }
+            request_dynamic_layer(s, l.get());
             continue;
         }
         pr::Frame f;
@@ -465,8 +589,8 @@ static void pump_audio_mix(PrSource *s, float seconds) {
             any = true;
         pump_audio(a.get());
     }
-    if (!any)
-        return;
+    // 欠载也照样输出（全 0 的帧），保持音频时间线连续；
+    // 直接 return 会让 OBS 把它当成断流，听起来就是"一会儿有一会儿没"
 
     for (int i = 0; i < frames; ++i) {
         s->mix_l[i] = std::max(-1.0f, std::min(1.0f, s->mix_l[i]));
@@ -568,9 +692,10 @@ static void pr_tick(void *data, float seconds) {
     }
 
     sync_layers(s);
-    pump_video(s);
+    // 音频先走：它是主时钟。视频再慢（4K 硬解不动的场景）也只影响画面，不影响声音
     if (s->playing)
         pump_audio_mix(s, dt);
+    pump_video(s);
 }
 
 static void pr_render(void *data, gs_effect_t *effect) {
@@ -638,7 +763,7 @@ static obs_properties_t *pr_properties(void *data) {
     obs_properties_add_path(p, "media_root", "素材根目录（找不到素材时来这里按文件名找）",
                             OBS_PATH_DIRECTORY, nullptr, nullptr);
     obs_properties_add_bool(p, "use_proxy",
-                            "使用代理剪辑模式（4K/高码率工程：解码走 720p 代理，画面会软但能实时）");
+                            "使用代理剪辑模式（4K/高码率工程：解码走 720p 代理；建议同时把输出画布设成 1280x720）");
     obs_properties_add_path(p, "proxy_dir", "代理目录（放与素材同名的代理文件，按文件名匹配）",
                             OBS_PATH_DIRECTORY, nullptr, nullptr);
     obs_properties_add_text(p, "canvas", "输出画布（留空 = 用工程画布，例如 1920x1080）",

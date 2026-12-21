@@ -241,9 +241,9 @@ bool grab_frame(const LayerOpts &o, Frame &out, std::string &err) {
     }
     std::string cmd;
     if (o.still) {
-        cmd = "ffmpeg -nostdin -v error -hide_banner -loop 1 -i '" + o.file + "'";
-        if (o.in_sec > 0.001)
-            cmd += " -ss " + fmt_d(o.in_sec);
+        // 静帧不要 -loop 1，更不要 -ss：PNG 走了 -loop 1 之后，-ss 10 等于让 ffmpeg
+        // 空转 250 帧 1080p PNG（实测单层 138 秒），画面一样是那一张。
+        cmd = "ffmpeg -nostdin -v error -hide_banner -i '" + o.file + "'";
         cmd += " -frames:v 1 -an -sn -dn -vf '" + build_filter(o) + "' -f rawvideo -pix_fmt rgba -";
     } else {
         double at = o.in_sec;
