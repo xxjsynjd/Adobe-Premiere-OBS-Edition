@@ -1,0 +1,611 @@
+// obs_prproj_source.cpp —— APOE 的主体：OBS 源，直接播 .prproj 时间轴
+//
+// 和 APPE（那个 Python 版导出器）的关系：同一个工程解析规则、同一套 Motion/Opacity 换算，
+// 但不再"先渲染成 mp4"——源内部按时间轴实时拉素材、逐层贴到画布上，
+// 所以改一下工程里的位置/时长，在 OBS 里刷新就能立刻看到。
+//
+// 结构：
+//   tick   —— 推进播放时钟；进出片段的窗口时启停该层的解码器；抓新帧上传纹理；混音频
+//   render —— 黑底 + 按轨道从 V1 往上逐层 obs_source_draw
+//   audio  —— 每个音频片段一个 ffmpeg 子进程（-re 限速），按窗口叠加后整帧输出
+#include <obs-module.h>
+#include <graphics/graphics.h>
+#include <util/platform.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unistd.h>
+#include <vector>
+
+#include "compose.hpp"
+#include "decoder.hpp"
+#include "prproj.hpp"
+
+#define SRC_ID "prproj_timeline"
+#define SRC_NAME "Premiere 时间轴（APOE）"
+
+namespace {
+
+constexpr int AUDIO_RATE = 48000;
+constexpr int AUDIO_CH = 2;
+
+// ───────────────────────── 视频层 ─────────────────────────
+struct VideoLayer {
+    int clip_idx = -1;
+    pr::LayerDecoder dec;
+    gs_texture_t *tex = nullptr;
+    uint64_t last_seq = 0;
+    pr::Placement pl;
+    double start = 0, end = 0;
+};
+
+// ───────────────────────── 音频层 ─────────────────────────
+struct AudioLayer {
+    int clip_idx = -1;
+    pid_t pid = -1;
+    int fd = -1;
+    double start = 0, end = 0;
+    std::vector<float> ring;  // 交错 stereo float
+    size_t rd = 0;
+
+    void kill_proc() {
+        if (fd >= 0) {
+            close(fd);
+            fd = -1;
+        }
+        if (pid > 0) {
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            int st = 0;
+            waitpid(pid, &st, WNOHANG);
+            pid = -1;
+        }
+        ring.clear();
+        rd = 0;
+    }
+};
+
+// ───────────────────────── 源 ─────────────────────────
+struct PrSource {
+    obs_source_t *source = nullptr;
+    std::mutex mu;
+
+    pr::Timeline tl;
+    bool loaded = false;
+    std::string load_error;
+    std::string warnings_joined;
+
+    std::string project_path, media_root, canvas_str;
+    bool loop = true;
+
+    int canvas_w = 1920, canvas_h = 1080;
+    double fps = 30.0;
+
+    bool playing = true;
+    double pos = 0.0;
+    uint64_t last_tick_ns = 0;
+
+    std::vector<std::unique_ptr<VideoLayer>> vlayers;
+    std::vector<std::unique_ptr<AudioLayer>> alayers;
+
+    // 音频输出缓冲
+    std::vector<float> mix_l, mix_r;
+};
+
+// ───────────────────────── 工具 ─────────────────────────
+static void destroy_video_layers(PrSource *s) {
+    for (auto &l : s->vlayers) {
+        l->dec.stop();
+        if (l->tex) {
+            gs_texture_destroy(l->tex);
+            l->tex = nullptr;
+        }
+    }
+    s->vlayers.clear();
+}
+
+static void destroy_audio_layers(PrSource *s) {
+    for (auto &a : s->alayers)
+        a->kill_proc();
+    s->alayers.clear();
+}
+
+static void seek_to(PrSource *s, double t) {
+    destroy_video_layers(s);
+    destroy_audio_layers(s);
+    s->pos = t;
+    s->last_tick_ns = os_gettime_ns();
+}
+
+static bool start_audio_layer(PrSource *s, int idx) {
+    const pr::AudioClip &a = s->tl.audio_clips[idx];
+    if (a.local_path.empty() || a.muted)
+        return false;
+    double in = a.in_point + (s->pos - a.start);
+    if (in < 0)
+        in = 0;
+    double dur = a.end - std::max(a.start, s->pos);
+    if (dur <= 0.02)
+        return false;
+
+    char cmd[4096];
+    snprintf(cmd, sizeof(cmd),
+             "ffmpeg -nostdin -v error -hide_banner -re -ss %.4f -i '%s' -t %.4f -vn -sn -dn "
+             "-f f32le -ar %d -ac %d -",
+             in, a.local_path.c_str(), dur, AUDIO_RATE, AUDIO_CH);
+
+    int fds[2];
+    if (pipe(fds) != 0)
+        return false;
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(fds[0]);
+        close(fds[1]);
+        return false;
+    }
+    if (pid == 0) {
+        setpgid(0, 0);
+        dup2(fds[1], STDOUT_FILENO);
+        close(fds[0]);
+        close(fds[1]);
+        int dn = open("/dev/null", O_WRONLY);
+        if (dn >= 0) {
+            dup2(dn, STDERR_FILENO);
+            close(dn);
+        }
+        execl("/bin/sh", "sh", "-c", cmd, (char *)nullptr);
+        _exit(127);
+    }
+    close(fds[1]);
+    fcntl(fds[0], F_SETFL, O_NONBLOCK);
+
+    auto al = std::make_unique<AudioLayer>();
+    al->clip_idx = idx;
+    al->pid = pid;
+    al->fd = fds[0];
+    al->start = a.start;
+    al->end = a.end;
+    s->alayers.push_back(std::move(al));
+    return true;
+}
+
+// 把子进程已产出的样本读进 ring
+static void pump_audio(AudioLayer *a) {
+    if (a->fd < 0)
+        return;
+    float buf[4096];
+    for (;;) {
+        ssize_t n = read(a->fd, buf, sizeof(buf));
+        if (n > 0) {
+            a->ring.insert(a->ring.end(), buf, buf + n / sizeof(float));
+            continue;
+        }
+        break;
+    }
+    // 消费过的部分定期压缩
+    if (a->rd > 0 && a->rd >= a->ring.size()) {
+        a->ring.clear();
+        a->rd = 0;
+    } else if (a->rd > (size_t)AUDIO_RATE * AUDIO_CH * 4) {
+        a->ring.erase(a->ring.begin(), a->ring.begin() + a->rd);
+        a->rd = 0;
+    }
+}
+
+// ───────────────────────── 加载工程 ─────────────────────────
+static void do_load(PrSource *s) {
+    destroy_video_layers(s);
+    destroy_audio_layers(s);
+    s->loaded = false;
+    s->load_error.clear();
+    s->warnings_joined.clear();
+    s->tl = pr::Timeline();
+
+    if (s->project_path.empty()) {
+        s->load_error = "没选工程文件";
+        return;
+    }
+
+    pr::Options opt;
+    opt.media_root = s->media_root;
+    opt.verbose = true;
+    std::string err;
+    if (!pr::parse_project(s->project_path, opt, s->tl, err)) {
+        s->load_error = err;
+        blog(LOG_WARNING, "[prproj] 解析失败: %s", err.c_str());
+        return;
+    }
+
+    s->canvas_w = s->tl.width;
+    s->canvas_h = s->tl.height;
+    int cw = 0, ch = 0;
+    if (sscanf(s->canvas_str.c_str(), "%dx%d", &cw, &ch) == 2 && cw > 1 && ch > 1) {
+        s->canvas_w = cw - cw % 2;
+        s->canvas_h = ch - ch % 2;
+    }
+    s->canvas_w -= s->canvas_w % 2;
+    s->canvas_h -= s->canvas_h % 2;
+    s->fps = s->tl.fps > 0 ? s->tl.fps : 30.0;
+
+    for (const auto &w : s->tl.warnings) {
+        if (!s->warnings_joined.empty())
+            s->warnings_joined += "；";
+        s->warnings_joined += w;
+        blog(LOG_INFO, "[prproj] %s", w.c_str());
+    }
+
+    s->loaded = true;
+    s->pos = 0;
+    s->playing = true;
+    s->last_tick_ns = os_gettime_ns();
+    blog(LOG_INFO, "[prproj] 载入 %s：%dx%d @ %.3ffps，%.2fs，%zu 片段",
+         s->project_path.c_str(), s->tl.width, s->tl.height, s->fps, s->tl.duration,
+         s->tl.clips.size());
+}
+
+// ───────────────────────── 层同步 ─────────────────────────
+static void sync_layers(PrSource *s) {
+    double t = s->pos;
+
+    // 视频：踢掉已经出窗口的
+    for (auto it = s->vlayers.begin(); it != s->vlayers.end();) {
+        if (t < (*it)->start - 0.001 || t >= (*it)->end) {
+            (*it)->dec.stop();
+            if ((*it)->tex) {
+                gs_texture_destroy((*it)->tex);
+                (*it)->tex = nullptr;
+            }
+            it = s->vlayers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = s->alayers.begin(); it != s->alayers.end();) {
+        if (t < (*it)->start - 0.001 || t >= (*it)->end) {
+            (*it)->kill_proc();
+            it = s->alayers.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
+    auto has_v = [&](int idx) {
+        for (auto &l : s->vlayers)
+            if (l->clip_idx == idx)
+                return true;
+        return false;
+    };
+    auto has_a = [&](int idx) {
+        for (auto &l : s->alayers)
+            if (l->clip_idx == idx)
+                return true;
+        return false;
+    };
+
+    // 视频：新进入窗口的起解码
+    for (size_t i = 0; i < s->tl.clips.size(); ++i) {
+        const pr::Clip &c = s->tl.clips[i];
+        if (t < c.start || t >= c.end || !c.usable())
+            continue;
+        if (has_v((int)i))
+            continue;
+        if (c.is_text || c.local_path.empty())
+            continue;
+
+        pr::Placement pl = pr::placement_of(c, s->canvas_w, s->canvas_h, s->tl.width, s->tl.height);
+        pr::LayerOpts lo;
+        lo.file = c.local_path;
+        lo.in_sec = c.in_point + (t - c.start);
+        lo.dur_sec = c.end - t;
+        lo.out_w = pl.scale_w;
+        lo.out_h = pl.scale_h;
+        lo.box_w = pl.box_w;
+        lo.box_h = pl.box_h;
+        lo.rotation = c.rotation;
+        lo.opacity = c.opacity;
+        lo.still = c.is_still;
+        lo.fps = s->fps;
+
+        auto layer = std::make_unique<VideoLayer>();
+        layer->clip_idx = (int)i;
+        layer->pl = pl;
+        layer->start = c.start;
+        layer->end = c.end;
+        if (!layer->dec.start(lo, true)) {
+            blog(LOG_WARNING, "[prproj] 层启动失败 V%d %s: %s", c.track + 1, c.name().c_str(),
+                 layer->dec.error().c_str());
+            continue;
+        }
+        s->vlayers.push_back(std::move(layer));
+    }
+
+    // 音频
+    for (size_t i = 0; i < s->tl.audio_clips.size(); ++i) {
+        const pr::AudioClip &a = s->tl.audio_clips[i];
+        if (t < a.start || t >= a.end || a.local_path.empty() || a.muted)
+            continue;
+        if (has_a((int)i))
+            continue;
+        start_audio_layer(s, (int)i);
+    }
+
+    // 按轨道排序，保证 V1 在底下
+    std::stable_sort(s->vlayers.begin(), s->vlayers.end(), [&](const std::unique_ptr<VideoLayer> &a,
+                                                               const std::unique_ptr<VideoLayer> &b) {
+        return s->tl.clips[a->clip_idx].track < s->tl.clips[b->clip_idx].track;
+    });
+}
+
+// 取新帧 → 纹理
+static void pump_video(PrSource *s) {
+    for (auto &l : s->vlayers) {
+        pr::Frame f;
+        if (!l->dec.poll(l->last_seq, f))
+            continue;
+        if (!l->tex) {
+            const uint8_t *ptr = f.rgba.data();
+            l->tex = gs_texture_create(f.w, f.h, GS_RGBA, 1, &ptr, 0);
+        } else {
+            gs_texture_set_image(l->tex, f.rgba.data(), f.w * 4, false);
+        }
+    }
+}
+
+// 混音并输出
+static void pump_audio_mix(PrSource *s, float seconds) {
+    if (s->alayers.empty())
+        return;
+    int frames = (int)lround(seconds * AUDIO_RATE);
+    if (frames <= 0)
+        return;
+    if (frames > AUDIO_RATE)  // 卡顿时最多补 1 秒
+        frames = AUDIO_RATE;
+
+    s->mix_l.assign(frames, 0.0f);
+    s->mix_r.assign(frames, 0.0f);
+
+    bool any = false;
+    for (auto &a : s->alayers) {
+        pump_audio(a.get());
+        if (a->rd >= a->ring.size())
+            continue;
+        size_t avail = (a->ring.size() - a->rd) / AUDIO_CH;
+        size_t n = std::min((size_t)frames, avail);
+        for (size_t i = 0; i < n; ++i) {
+            float l = a->ring[a->rd + i * 2 + 0];
+            float r = a->ring[a->rd + i * 2 + 1];
+            s->mix_l[i] += l;
+            s->mix_r[i] += r;
+        }
+        a->rd += n * AUDIO_CH;
+        if (n)
+            any = true;
+        pump_audio(a.get());
+    }
+    if (!any)
+        return;
+
+    for (int i = 0; i < frames; ++i) {
+        s->mix_l[i] = std::max(-1.0f, std::min(1.0f, s->mix_l[i]));
+        s->mix_r[i] = std::max(-1.0f, std::min(1.0f, s->mix_r[i]));
+    }
+
+    obs_source_audio out = {};
+    out.data[0] = (const uint8_t *)s->mix_l.data();
+    out.data[1] = (const uint8_t *)s->mix_r.data();
+    out.frames = frames;
+    out.speakers = SPEAKERS_STEREO;
+    out.format = AUDIO_FORMAT_FLOAT_PLANAR;
+    out.samples_per_sec = AUDIO_RATE;
+    out.timestamp = os_gettime_ns();
+    obs_source_output_audio(s->source, &out);
+}
+
+// ───────────────────────── OBS 回调 ─────────────────────────
+static const char *pr_name(void *) { return SRC_NAME; }
+
+static void pr_update(void *data, obs_data_t *settings) {
+    auto *s = (PrSource *)data;
+    std::lock_guard<std::mutex> lk(s->mu);
+
+    const char *path = obs_data_get_string(settings, "project");
+    const char *root = obs_data_get_string(settings, "media_root");
+    const char *canvas = obs_data_get_string(settings, "canvas");
+    bool loop = obs_data_get_bool(settings, "loop");
+
+    std::string np = path ? path : "";
+    std::string nr = root ? root : "";
+    std::string nc = canvas ? canvas : "";
+
+    bool changed = (np != s->project_path) || (nr != s->media_root) || (nc != s->canvas_str);
+    s->project_path = np;
+    s->media_root = nr;
+    s->canvas_str = nc;
+    s->loop = loop;
+
+    if (changed || !s->loaded)
+        do_load(s);
+}
+
+static void *pr_create(obs_data_t *settings, obs_source_t *source) {
+    auto *s = new PrSource();
+    s->source = source;
+    s->last_tick_ns = os_gettime_ns();
+    pr_update(s, settings);
+    return s;
+}
+
+static void pr_destroy(void *data) {
+    auto *s = (PrSource *)data;
+    {
+        std::lock_guard<std::mutex> lk(s->mu);
+        destroy_video_layers(s);
+        destroy_audio_layers(s);
+    }
+    delete s;
+}
+
+static uint32_t pr_width(void *data) {
+    auto *s = (PrSource *)data;
+    return (uint32_t)s->canvas_w;
+}
+static uint32_t pr_height(void *data) {
+    auto *s = (PrSource *)data;
+    return (uint32_t)s->canvas_h;
+}
+
+static void pr_tick(void *data, float seconds) {
+    auto *s = (PrSource *)data;
+    std::lock_guard<std::mutex> lk(s->mu);
+    if (!s->loaded)
+        return;
+
+    uint64_t now = os_gettime_ns();
+    double dt = s->last_tick_ns ? (double)(now - s->last_tick_ns) / 1e9 : 0.0;
+    s->last_tick_ns = now;
+    if (dt < 0 || dt > 1.0)
+        dt = seconds > 0 ? seconds : 0.0;
+
+    if (s->playing) {
+        s->pos += dt;
+        if (s->pos >= s->tl.duration) {
+            if (s->loop) {
+                seek_to(s, 0);
+            } else {
+                s->pos = s->tl.duration > 0 ? s->tl.duration - 0.001 : 0;
+                s->playing = false;
+            }
+        }
+    }
+
+    sync_layers(s);
+    pump_video(s);
+    if (s->playing)
+        pump_audio_mix(s, dt);
+}
+
+static void pr_render(void *data, gs_effect_t *effect) {
+    auto *s = (PrSource *)data;
+    std::lock_guard<std::mutex> lk(s->mu);
+
+    // 黑底
+    gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
+    if (solid) {
+        gs_technique_t *tech = gs_effect_get_technique(solid, "Solid");
+        vec4 black = {0.0f, 0.0f, 0.0f, 1.0f};
+        gs_effect_set_vec4(gs_effect_get_param_by_name(solid, "color"), &black);
+        gs_technique_begin(tech);
+        gs_technique_begin_pass(tech, 0);
+        gs_draw_sprite(nullptr, 0, s->canvas_w, s->canvas_h);
+        gs_technique_end_pass(tech);
+        gs_technique_end(tech);
+    }
+
+    if (!s->loaded)
+        return;
+
+    for (auto &l : s->vlayers) {
+        if (!l->tex)
+            continue;
+        obs_source_draw(l->tex, l->pl.ox, l->pl.oy, 0, 0, false);
+    }
+    UNUSED_PARAMETER(effect);
+}
+
+static void pr_activate(void *data) {
+    auto *s = (PrSource *)data;
+    std::lock_guard<std::mutex> lk(s->mu);
+    s->last_tick_ns = os_gettime_ns();
+}
+static void pr_deactivate(void *data) {
+    auto *s = (PrSource *)data;
+    std::lock_guard<std::mutex> lk(s->mu);
+    destroy_video_layers(s);
+    destroy_audio_layers(s);
+}
+
+static void pr_defaults(obs_data_t *settings) {
+    obs_data_set_default_string(settings, "canvas", "");
+    obs_data_set_default_bool(settings, "loop", true);
+}
+
+static obs_properties_t *pr_properties(void *data) {
+    obs_properties_t *p = obs_properties_create();
+    obs_properties_add_path(p, "project", "工程文件 (.prproj)", OBS_PATH_FILE,
+                            "Premiere 工程 (*.prproj)", nullptr);
+    obs_properties_add_path(p, "media_root", "素材根目录（找不到素材时来这里按文件名找）",
+                            OBS_PATH_DIRECTORY, nullptr, nullptr);
+    obs_properties_add_text(p, "canvas", "输出画布（留空 = 用工程画布，例如 1920x1080）",
+                            OBS_TEXT_DEFAULT);
+    obs_properties_add_bool(p, "loop", "循环播放");
+    obs_properties_add_button(p, "reload", "重新载入工程", [](obs_properties_t *, obs_property_t *,
+                                                              void *d) {
+        auto *s = (PrSource *)d;
+        std::lock_guard<std::mutex> lk(s->mu);
+        do_load(s);
+        return true;
+    });
+    obs_properties_add_button(p, "restart", "从头播放", [](obs_properties_t *, obs_property_t *, void *d) {
+        auto *s = (PrSource *)d;
+        std::lock_guard<std::mutex> lk(s->mu);
+        seek_to(s, 0);
+        s->playing = true;
+        return true;
+    });
+    obs_properties_add_button(p, "toggle", "暂停 / 继续", [](obs_properties_t *, obs_property_t *,
+                                                           void *d) {
+        auto *s = (PrSource *)d;
+        std::lock_guard<std::mutex> lk(s->mu);
+        s->playing = !s->playing;
+        for (auto &l : s->vlayers)
+            l->dec.set_paused(!s->playing);
+        s->last_tick_ns = os_gettime_ns();
+        return true;
+    });
+
+    if (data) {
+        auto *s = (PrSource *)data;
+        std::string msg;
+        if (!s->load_error.empty())
+            msg = "错误：" + s->load_error;
+        else if (!s->loaded)
+            msg = "未载入";
+        else
+            msg = "已载入：" + std::to_string((int)s->tl.clips.size()) + " 个片段，" +
+                  std::to_string((int)s->tl.audio_clips.size()) + " 条音频，" +
+                  std::to_string((int)s->tl.duration) + " 秒" +
+                  (s->warnings_joined.empty() ? "" : " ｜ 注意：" + s->warnings_joined);
+        obs_properties_add_text(p, "status", msg.c_str(), OBS_TEXT_INFO);
+    }
+    return p;
+}
+
+static void pr_get_defaults(obs_data_t *settings) { pr_defaults(settings); }
+
+}  // namespace
+
+obs_source_info prproj_source_info = {
+    .id = SRC_ID,
+    .type = OBS_SOURCE_TYPE_INPUT,
+    .output_flags = OBS_SOURCE_VIDEO | OBS_SOURCE_AUDIO | OBS_SOURCE_CUSTOM_DRAW,
+    .get_name = pr_name,
+    .create = pr_create,
+    .destroy = pr_destroy,
+    .get_width = pr_width,
+    .get_height = pr_height,
+    .get_defaults = pr_get_defaults,
+    .get_properties = pr_properties,
+    .update = pr_update,
+    .activate = pr_activate,
+    .deactivate = pr_deactivate,
+    .video_tick = pr_tick,
+    .video_render = pr_render,
+};

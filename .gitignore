@@ -1,0 +1,6 @@
+build/
+pkglinux/
+*.tar.gz
+*.so
+*.o
+__pycache__/

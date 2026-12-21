@@ -1,0 +1,112 @@
+# APOE —— Adobe Premiere OBS Edition
+
+直接在 OBS 里播 Premiere 工程。
+
+把 `.prproj` 拖进 OBS 当来源用，不用先渲染成 mp4。
+
+这是 APPE（`Adobe-Premiere-Pro-Python-Edition`）那个 Python 导出器的 **C++ 重写版**：
+工程解析规则、Motion/Opacity 换算、音频对齐逻辑全部沿用，只是从「跑 ffmpeg 出一条
+mp4」变成「源内部按时间轴实时拉素材、逐层贴到画布上」。
+
+所以改一下工程里的位置/时长，存盘后在 OBS 里点一下「重新载入工程」就能立刻看到，
+不必再等一次渲染。
+
+## 与 Python 版的对应关系
+
+| APPE（Python 版） | APOE（本仓库） | 干什么 |
+|---|---|---|
+| `pr_timeline.py` | `src/prproj.cpp` | 解析 prproj → 轨道模型（两代 schema、tick 换算、路径映射） |
+| `pr_render.py` 的几何 | `src/compose.cpp` | Motion 位置/缩放/旋转/锚点 → overlay 坐标与尺寸 |
+| `pr_render.py` 的取帧 | `src/decoder.cpp` | 每层一个 ffmpeg 子进程，输出 RGBA rawvideo |
+| `pr_render.py` 的混音 | `src/audio_mix.cpp` | atrim → adelay → amix（`normalize=0`） |
+| `progress_dialog.py` | — | 不需要了，实时播 |
+
+## 实测（都用 fixture 工程跑过）
+
+fixture：640×360 @30fps，5 秒，V1 红底(入点 1s) / V2 蓝(50% 缩放在 0.75:0.25) / V3 绿图，
+A1 440Hz / A2 880Hz。
+
+画面按时间点采样（`prproj_render -t` 导出 PNG 后读像素）：
+
+| 时刻 | V1 区(200,120) | V2 区(500,50) | V3 区(300,120) |
+|---|---|---|---|
+| 0.5s | 红 | 黑 | 红（绿未开始，红垫在下面） |
+| 2.0s | 红 | 蓝 | 绿 |
+| 3.2s | 黑（红已结束） | 蓝 | 绿 |
+| 4.8s | 黑 | 黑（蓝已结束） | 绿 |
+
+音频 RMS（分段测电平）：
+
+| 区间 | 结果 |
+|---|---|
+| 0.2–1.2s | 只有 A1 → 0.0625 |
+| 2.0–2.8s | A1+A2 叠加 → 0.0884（≈√2 倍） |
+| 3.4–4.2s | 只剩 A2 → 0.0625 |
+| 4.7–4.9s | 尾部静音 → 0 |
+
+`amix` 的输入数 = 工程里真实参与的视频/音频片段数，不是把所有素材糊在一条音轨上。
+
+## 构建
+
+```bash
+# Linux（自动找 obs 头：系统包 → ~/obs-studio/libobs）
+./scripts/build-linux.sh
+# 或显式指定
+./scripts/build-linux.sh /usr/include/obs /usr/include
+
+# 装进 OBS
+tar xzf APOE-1.0.0-linux-x86_64.tar.gz
+cd APOE-1.0.0-linux-x86_64 && ./install.sh
+```
+
+构建只需要 `g++ + zlib`：`.so` 里对 `libobs`/`gs_*` 的引用保持未定义，
+运行时由 OBS 自己的 `libobs.so` 解析（和希沃播放器插件同一套做法）。
+
+**运行期需要 `ffmpeg` 在 PATH 里**（解码走子进程，不链接 libav）。
+
+## 用法
+
+来源 → `+` → **Premiere 时间轴（APOE）** → 选 `.prproj`
+
+| 属性 | 说明 |
+|---|---|
+| 工程文件 | `.prproj`（gzip 或明文 XML 都认） |
+| 素材根目录 | 工程里存的是 Windows 路径，找不到时按文件名到这个目录找 |
+| 输出画布 | 留空 = 用工程 `<FrameRect>`；填 `1920x1080` 可覆盖并等比缩放 |
+| 循环播放 | 播到结尾自动回头 |
+| 重新载入工程 / 从头播放 / 暂停继续 | 三个按钮，改完工程不用重启 OBS |
+
+## 命令行校验（不装 OBS 也能用）
+
+```bash
+./prproj_render 工程.prproj --list                    # 打印时间轴，看解析对不对
+./prproj_render 工程.prproj -t 3.2 -o out.png         # 合成某一刻，肉眼比对
+./prproj_render 工程.prproj --audio out.wav           # 只导混音
+./prproj_render 工程.prproj -t 0 --all -o frames/     # 逐帧导出序列
+```
+
+`--list` 的输出格式和 Python 版日志一致（`V1 名字 start→end 入点 WxH @ (x,y)`），
+方便和原导出器对照。
+
+## 与 Python 版的行为差异
+
+1. **入点取值修正**：Python 版只读 `VideoClip/Clip/InPoint`，遇到只在 `TrackItem/InPoint`
+   写入点的工程会算成 0（fixture 就是这种写法）。这里优先 `TrackItem/InPoint`，没有才回落。
+2. **旋转尺寸修正**：Python 版把「旋转后的包围盒」当作 `scale` 的目标尺寸，旋转片段会被放大
+   两次。这里 scale 到旋转前尺寸，包围盒交给 `rotate` 滤镜自己长出来，再强制对齐到算好的
+   偶数值（保证 rawvideo 帧长可预测）。
+
+## 不处理的（和 APPE 一致）
+
+- 转场：一律硬切（`TransitionKey` 未解析）
+- 速度 / 时间重映射
+- 关键帧动画：只取 0 秒的值（`StartKeyframe`）
+- 文字层（`AE.ADBE Text`）：跳过，载入时在日志和属性里提示数量
+- 音频轨道自带的音量包络
+
+## 已知限制
+
+- **Linux 优先**：Windows 版要交叉编译（llvm-mingw 环境已有），还需要把 `ffmpeg.exe`
+  放进 PATH 或随包附带 —— 这一版还没出 Windows 二进制
+- 每层一个 ffmpeg 子进程，轨道特别多（>16 层同时可见）时 CPU 会吃紧
+- 拖拽 scrub 不在工程的帧边界上时，画面按最近的解码帧显示（`-re` 实时出帧，不回溯）

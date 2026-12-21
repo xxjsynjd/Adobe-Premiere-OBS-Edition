@@ -1,0 +1,166 @@
+// pr_cli.cpp —— 命令行校验器：不装 OBS 也能看工程解析对不对、画面合得对不对
+//
+//   prproj_render <工程.prproj> --list                     # 打印时间轴
+//   prproj_render <工程.prproj> -t 3.2 -o out.png          # 合成某一时刻
+//   prproj_render <工程.prproj> -t 3.2 --canvas 1280x720   # 指定画布
+//
+// 这个 CLI 存在的意义：OBS 插件的画面逻辑和它共用 compose/decoder，
+// 所以"CLI 合出来的图对"就等于"插件里那一层贴对了"。
+#include "audio_mix.hpp"
+#include "compose.hpp"
+#include "decoder.hpp"
+#include "prproj.hpp"
+
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+
+static void usage() {
+    printf("用法:\n"
+           "  prproj_render <工程.prproj> --list\n"
+           "  prproj_render <工程.prproj> -t <秒> -o <输出.png> [-o2 ...]\n"
+           "选项:\n"
+           "  --canvas WxH      覆盖输出画布（默认用工程画布）\n"
+           "  --media-root DIR  素材根目录（工程里的 Windows 路径按 basename 到这里找）\n"
+           "  --map 原名=本机路径  强制映射某个素材（可重复）\n"
+           "  --all             按工程帧率把整条时间轴逐帧导出为 png 序列（-o 作前缀）\n"
+           "  -v                详细输出\n");
+}
+
+int main(int argc, char **argv) {
+    if (argc < 2) {
+        usage();
+        return 2;
+    }
+    std::string proj = argv[1];
+    bool list_only = false, verbose = false, all = false;
+    std::string out_png, audio_out;
+    double t = -1;
+    int cw = 0, ch = 0;
+    pr::Options opt;
+
+    for (int i = 2; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "--list")
+            list_only = true;
+        else if (a == "-v")
+            verbose = true;
+        else if (a == "--audio" && i + 1 < argc)
+            audio_out = argv[++i];
+        else if (a == "--all")
+            all = true;
+        else if (a == "-t" && i + 1 < argc)
+            t = atof(argv[++i]);
+        else if (a == "-o" && i + 1 < argc)
+            out_png = argv[++i];
+        else if (a == "--canvas" && i + 1 < argc) {
+            int w = 0, h = 0;
+            if (sscanf(argv[++i], "%dx%d", &w, &h) == 2) {
+                cw = w;
+                ch = h;
+            }
+        } else if (a == "--media-root" && i + 1 < argc)
+            opt.media_root = argv[++i];
+        else if (a == "--map" && i + 1 < argc) {
+            std::string kv = argv[++i];
+            size_t eq = kv.find('=');
+            if (eq != std::string::npos)
+                opt.media_map.emplace_back(kv.substr(0, eq), kv.substr(eq + 1));
+        } else {
+            fprintf(stderr, "未知参数: %s\n", a.c_str());
+            usage();
+            return 2;
+        }
+    }
+    opt.verbose = verbose;
+
+    pr::Timeline tl;
+    std::string err;
+    if (!pr::parse_project(proj, opt, tl, err)) {
+        fprintf(stderr, "解析失败: %s\n", err.c_str());
+        return 1;
+    }
+
+    printf("工程: %s\n", proj.c_str());
+    printf("画布: %dx%d @ %.3ffps   时长: %.3fs   片段: %zu 视频 / %zu 音频\n", tl.width, tl.height,
+           tl.fps, tl.duration, tl.clips.size(), tl.audio_clips.size());
+    for (const auto &w : tl.warnings)
+        printf("  ⚠ %s\n", w.c_str());
+
+    if (!audio_out.empty()) {
+        int used = 0;
+        std::string cmd = pr::build_audio_command(tl, pr::AudioMixOpts(), audio_out, &used);
+        if (cmd.empty()) {
+            fprintf(stderr, "没有可混音的音频片段\n");
+            return 1;
+        }
+        printf("混音：%d 个音频片段\n%s\n", used, cmd.c_str());
+        int rc = system(cmd.c_str());
+        if (rc != 0) {
+            fprintf(stderr, "ffmpeg 混音失败\n");
+            return 1;
+        }
+        printf("已写出 %s\n", audio_out.c_str());
+        return 0;
+    }
+
+    if (list_only || (t < 0 && !all)) {
+        for (const auto &c : tl.clips) {
+            pr::Placement pl = pr::placement_of(c, cw > 0 ? cw : tl.width, ch > 0 ? ch : tl.height, tl.width,
+                                                tl.height);
+            printf("V%d %-28s %6.2f→%6.2fs  入点%6.2f  %dx%d→%dx%d @ (%d,%d)%s%s\n", c.track + 1,
+                   c.name().c_str(), c.start, c.end, c.in_point, c.source_w, c.source_h, pl.box_w, pl.box_h,
+                   pl.ox, pl.oy, c.is_text ? " [文字]" : "", c.local_path.empty() ? " [缺素材]" : "");
+        }
+        for (const auto &a : tl.audio_clips)
+            printf("A%d %-28s %6.2f→%6.2fs  入点%6.2f%s%s\n", a.track + 1, a.name().c_str(), a.start, a.end,
+                   a.in_point, a.muted ? " [静音]" : "", a.local_path.empty() ? " [缺素材]" : "");
+        return 0;
+    }
+
+    pr::ComposeOpts co;
+    co.canvas_w = cw;
+    co.canvas_h = ch;
+    co.verbose = verbose;
+
+    if (all) {
+        if (out_png.empty())
+            out_png = "frame";
+        double step = 1.0 / (tl.fps > 0 ? tl.fps : 30.0);
+        int idx = 0;
+        for (double tt = 0; tt < tl.duration; tt += step) {
+            std::vector<uint8_t> rgba;
+            std::string e2;
+            if (!pr::compose_frame(tl, tt, co, rgba, e2))
+                continue;
+            char name[1024];
+            snprintf(name, sizeof(name), "%s_%05d.png", out_png.c_str(), idx++);
+            pr::write_png(name, rgba.data(), co.canvas_w > 0 ? co.canvas_w : tl.width,
+                          co.canvas_h > 0 ? co.canvas_h : tl.height);
+            printf("\r导出 %d 帧 (t=%.2f)", idx, tt);
+            fflush(stdout);
+        }
+        printf("\n完成，共 %d 帧\n", idx);
+        return 0;
+    }
+
+    if (out_png.empty()) {
+        fprintf(stderr, "需要 -o 指定输出 png\n");
+        return 2;
+    }
+
+    std::vector<uint8_t> rgba;
+    if (!pr::compose_frame(tl, t, co, rgba, err)) {
+        fprintf(stderr, "合成失败: %s\n", err.c_str());
+        return 1;
+    }
+    int ow = cw > 0 ? cw - cw % 2 : tl.width - tl.width % 2;
+    int oh = ch > 0 ? ch - ch % 2 : tl.height - tl.height % 2;
+    if (!pr::write_png(out_png, rgba.data(), ow, oh)) {
+        fprintf(stderr, "写 PNG 失败\n");
+        return 1;
+    }
+    printf("已写出 %s (%dx%d, t=%.3fs)\n", out_png.c_str(), ow, oh, t);
+    return 0;
+}
