@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(obs-prproj-source VERSION 1.6.0 LANGUAGES CXX)
+project(obs-prproj-source VERSION 1.7.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -43,7 +43,8 @@ if(PR_BUILD_PLUGIN)
     set(PLUGIN_SRC src/plugin-main.cpp src/obs_prproj_source.cpp ${CORE})
     if(APOE_WITH_EDITOR)
         find_package(Qt6 COMPONENTS Widgets REQUIRED)
-        list(APPEND PLUGIN_SRC src/editor/editor.cpp src/editor/onnx_panel.cpp src/editor/fx_panel.cpp)
+        list(APPEND PLUGIN_SRC src/editor/editor.cpp src/editor/onnx_panel.cpp src/editor/fx_panel.cpp
+                     src/editor/fx_param_widgets.cpp src/editor/clip_fx.cpp)
     endif()
     add_library(obs-prproj-source MODULE ${PLUGIN_SRC})
     target_include_directories(obs-prproj-source PRIVATE src)

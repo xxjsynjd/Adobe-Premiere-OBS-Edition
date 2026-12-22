@@ -5,6 +5,9 @@
 // 表格每行还显示该级的实时帧数 / 往返毫秒 —— 跟 PR 的效果控件一个意思。
 #include "fx_panel.hpp"
 
+#include <QDrag>
+#include <QMimeData>
+#include <QPainter>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDoubleSpinBox>
@@ -38,6 +41,42 @@ namespace fx = apoe::fx;
 
 namespace {
 
+
+// 可拖出的插件表：拖到「效果控件」或时间轴片段上就挂这个效果（PR 式）
+class FxTable : public QTableWidget {
+public:
+    FxTable(int rows, int cols, QWidget *parent = nullptr) : QTableWidget(rows, cols, parent) {
+        setDragEnabled(true);
+        setDragDropMode(QAbstractItemView::DragOnly);
+        setDefaultDropAction(Qt::CopyAction);
+    }
+
+protected:
+    void startDrag(Qt::DropActions) override {
+        int r = currentRow();
+        if (r < 0 || !item(r, 4))
+            return;
+        QVariant v = item(r, 4)->data(Qt::UserRole);
+        if (!v.isValid())
+            return;
+        auto *mime = new QMimeData;
+        mime->setData(QStringLiteral("application/x-apoe-fx"), v.toByteArray());
+        QString nm = item(r, 0) ? item(r, 0)->text() : QStringLiteral("fx");
+        auto *drag = new QDrag(this);
+        drag->setMimeData(mime);
+        QPixmap pm(160, 26);
+        pm.fill(QColor(45, 45, 48));
+        QPainter pt(&pm);
+        pt.setPen(QColor("#e8e8e8"));
+        pt.drawText(pm.rect().adjusted(6, 0, -6, 0), Qt::AlignVCenter | Qt::AlignLeft,
+                    pt.fontMetrics().elidedText(nm, Qt::ElideRight, 148));
+        pt.end();
+        drag->setPixmap(pm);
+        drag->setHotSpot(QPoint(8, 13));
+        drag->exec(Qt::CopyAction);
+    }
+};
+
 class FxPanel : public QWidget {
 public:
     explicit FxPanel(QWidget *parent) : QWidget(parent) {
@@ -48,7 +87,7 @@ public:
 
 private:
     QLineEdit *dir_ = nullptr;
-    QTableWidget *tbl_ = nullptr;
+    FxTable *tbl_ = nullptr;
     QComboBox *stage_ = nullptr;
     QSpinBox *fps_ = nullptr;
     QLabel *status_ = nullptr;
@@ -79,7 +118,7 @@ private:
 
         auto *split = new QSplitter(Qt::Vertical, this);
 
-        tbl_ = new QTableWidget(0, 5, this);
+        tbl_ = new FxTable(0, 5, this);
         tbl_->setHorizontalHeaderLabels({QStringLiteral("插件"), QStringLiteral("版本"),
                                          QStringLiteral("说明"), QStringLiteral("运行"),
                                          QStringLiteral("路径")});
@@ -225,7 +264,19 @@ private:
                 desc = QString::fromStdString(p.error);
             tbl_->setItem(i, 2, new QTableWidgetItem(desc));
             tbl_->setItem(i, 3, new QTableWidgetItem(QString()));
-            tbl_->setItem(i, 4, new QTableWidgetItem(QString::fromStdString(p.path)));
+            auto *pathItem = new QTableWidgetItem(QString::fromStdString(p.path));
+            {
+                // 拖拽载荷：path / name / param.<key>=<默认值>
+                std::string pay = "path=" + p.path + "\nname=" + p.name;
+                for (auto &sp : p.params) {
+                    const std::string v = vals_.count(p.path) && vals_[p.path].count(sp.key)
+                                              ? vals_[p.path][sp.key]
+                                              : sp.def;
+                    pay += "\nparam." + sp.key + "=" + v;
+                }
+                pathItem->setData(Qt::UserRole, QByteArray::fromStdString(pay));
+            }
+            tbl_->setItem(i, 4, pathItem);
         }
         tbl_->blockSignals(false);
     }

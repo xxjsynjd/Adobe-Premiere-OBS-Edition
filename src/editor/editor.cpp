@@ -13,8 +13,19 @@
 #include "../compose.hpp"
 #include "onnx_panel.hpp"
 #include "fx_panel.hpp"
+#include "clip_fx.hpp"
+#include "fx_param_widgets.hpp"
 
+#include <QDragEnterEvent>
+#include <QDragMoveEvent>
+#include <QDropEvent>
+#include <QMimeData>
 #include <QAction>
+#include <algorithm>
+#include <cmath>
+#include <functional>
+#include <set>
+#include <sstream>
 #include <QActionGroup>
 #include <QApplication>
 #include <QGuiApplication>
@@ -126,16 +137,27 @@ protected:
 // ───────────────────────── 时间轴 ─────────────────────────
 class TimelineView : public QWidget {
 public:
+    TimelineView() {
+        setAcceptDrops(true);
+        setFocusPolicy(Qt::StrongFocus);
+    }
+
     pr::Timeline *tl = nullptr;
     double pos = 0;
     double pps = 40.0;  // 像素/秒
-    int sel = -1;
+    int sel = -1;       // 主选（效果控件跟着它走）
+    std::set<int> selSet;  // 多选（Ctrl 点 / Shift 连选）
+    int selAudio = -1;
+    bool audioLinked = true;  // 音视频"链接"：选视频时音频跟着选，解绑后各选各的
     int trackH = 30;
     int headW = 104;
     int rulerH = 24;
 
     std::function<void(double)> onSeek;
     std::function<void(int)> onSelect;
+    std::function<void(const std::set<int> &)> onSelectMulti;
+    // 效果插件拖到片段上：(片段序号, mime 内容)
+    std::function<void(int, const std::string &)> onDropFx;
     // 编辑回调：(片段序号, 原开始, 原结束, 新开始, 新结束)
     std::function<void(int, double, double, double, double)> onEdit;
     std::function<void(int, bool)> onDelete;
@@ -248,14 +270,14 @@ protected:
             double ce = (i == tmpIdx && drag_ != DragNone) ? tmpE : c.end;
             QRect rc(x0 + (int)(cs * pps), rulerH + r * trackH + 3,
                      qMax(6, (int)((ce - cs) * pps)), trackH - 6);
+            const bool isSel = (i == sel) || selSet.count(i) > 0;
             QColor fill = c.is_text ? QColor("#7a5c2e") : QColor("#3c4a6b");
-            if (i == sel) {
+            if (isSel)
                 fill = c.is_text ? QColor("#9a7438") : QColor("#4d6191");
-            }
             QPainterPath path;
             path.addRoundedRect(rc, 3, 3);
             p.fillPath(path, fill);
-            p.setPen(i == sel ? QColor("#e8e8e8") : QColor("#2b3242"));
+            p.setPen(isSel ? QColor("#e8e8e8") : QColor("#2b3242"));
             p.drawPath(path);
             p.setPen(QColor("#cdd6e8"));
             p.drawText(rc.adjusted(5, 0, -3, 0), Qt::AlignLeft | Qt::AlignVCenter,
@@ -263,7 +285,8 @@ protected:
         }
 
         // 音频片段
-        for (const auto &a : tl->audio_clips) {
+        for (int j = 0; j < (int)tl->audio_clips.size(); ++j) {
+            const auto &a = tl->audio_clips[j];
             int r = V + a.track;
             if (r >= rowsN)
                 continue;
@@ -271,8 +294,9 @@ protected:
                      qMax(6, (int)((a.end - a.start) * pps)), trackH - 6);
             QPainterPath path;
             path.addRoundedRect(rc, 3, 3);
-            p.fillPath(path, QColor("#2f5040"));
-            p.setPen(QColor("#24402f"));
+            const bool aSel = (j == selAudio);
+            p.fillPath(path, aSel ? QColor("#3f6b54") : QColor("#2f5040"));
+            p.setPen(aSel ? QColor("#dff5e7") : QColor("#24402f"));
             p.drawPath(path);
             p.setPen(QColor("#bfe0cd"));
             p.drawText(rc.adjusted(5, 0, -3, 0), Qt::AlignLeft | Qt::AlignVCenter,
@@ -299,25 +323,82 @@ protected:
         int r = (int)((pt.y() - rulerH) / trackH);
         int V = vTracks();
 
-        // 先做命中测试（剪辑区）
-        int hit = -1;
-        if (pt.y() >= rulerH && r < V) {
-            int track = V - 1 - r;
-            for (int i = 0; i < (int)tl->clips.size(); ++i) {
-                const auto &c = tl->clips[i];
-                if (c.deleted)
-                    continue;
-                if (c.track == track && t >= c.start && t < c.end) {
-                    hit = i;
-                    break;
+        // 命中测试：视频区和音频区都要认
+        int hit = -1, aHit = -1;
+        if (pt.y() >= rulerH) {
+            if (r >= 0 && r < V) {
+                int track = V - 1 - r;
+                for (int i = 0; i < (int)tl->clips.size(); ++i) {
+                    const auto &c = tl->clips[i];
+                    if (c.deleted)
+                        continue;
+                    if (c.track == track && t >= c.start && t < c.end) {
+                        hit = i;
+                        break;
+                    }
+                }
+            } else if (r >= V && r < V + aTracks()) {
+                int atrack = r - V;
+                for (int j = 0; j < (int)tl->audio_clips.size(); ++j) {
+                    const auto &a = tl->audio_clips[j];
+                    if (a.track == atrack && t >= a.start && t < a.end) {
+                        aHit = j;
+                        break;
+                    }
                 }
             }
         }
-        sel = hit;
-        if (onSelect)
-            onSelect(sel);
+        const bool ctrl = (e->modifiers() & Qt::ControlModifier) != 0;
+        const bool shift = (e->modifiers() & Qt::ShiftModifier) != 0;
+        const double frame = 1.0 / qMax(1.0, tl->fps);
+
+        // 点音频：只动音频的选择（视频那边保持），音频没有拖动编辑
+        if (aHit >= 0) {
+            selAudio = (ctrl && selAudio == aHit) ? -1 : aHit;
+            drag_ = DragNone;
+            tmpIdx = -1;
+            update();
+            return;
+        }
 
         if (hit >= 0) {
+            if (ctrl) {
+                if (selSet.count(hit))
+                    selSet.erase(hit);
+                else
+                    selSet.insert(hit);
+                sel = selSet.empty() ? -1 : *selSet.rbegin();
+            } else if (shift && sel >= 0) {
+                int lo = qMin(sel, hit), hi = qMax(sel, hit);
+                int trk = tl->clips[sel].track;
+                selSet.clear();
+                for (int i = lo; i <= hi; ++i)
+                    if (!tl->clips[i].deleted && tl->clips[i].track == trk)
+                        selSet.insert(i);
+                selSet.insert(hit);
+                sel = hit;
+            } else {
+                selSet.clear();
+                selSet.insert(hit);
+                sel = hit;
+            }
+            // 链接：视频被选时，把时间对得上的音频也带上
+            if (audioLinked && !ctrl && !shift) {
+                selAudio = -1;
+                const auto &c0 = tl->clips[hit];
+                for (int j = 0; j < (int)tl->audio_clips.size(); ++j) {
+                    const auto &a = tl->audio_clips[j];
+                    if (qAbs(a.start - c0.start) < frame && qAbs(a.end - c0.end) < frame) {
+                        selAudio = j;
+                        break;
+                    }
+                }
+            }
+            if (onSelect)
+                onSelect(sel);
+            if (onSelectMulti)
+                onSelectMulti(selSet);
+
             const auto &c = tl->clips[hit];
             double xL = headW + c.start * pps, xR = headW + c.end * pps;
             double px = pt.x();
@@ -342,6 +423,15 @@ protected:
 
         drag_ = DragNone;
         tmpIdx = -1;
+        if (!ctrl) {
+            selSet.clear();
+            sel = -1;
+            selAudio = -1;
+            if (onSelect)
+                onSelect(-1);
+            if (onSelectMulti)
+                onSelectMulti(selSet);
+        }
         pos = t;
         if (onSeek)
             onSeek(t);
@@ -397,12 +487,94 @@ protected:
     }
 
     void keyPressEvent(QKeyEvent *e) override {
-        if ((e->key() == Qt::Key_Delete || e->key() == Qt::Key_Backspace) && sel >= 0 && onDelete) {
-            onDelete(sel, (e->modifiers() & Qt::ShiftModifier) != 0);
+        if ((e->key() == Qt::Key_Delete || e->key() == Qt::Key_Backspace) && onDelete) {
+            std::vector<int> victims(selSet.begin(), selSet.end());
+            if (victims.empty() && sel >= 0)
+                victims.push_back(sel);
+            if (victims.empty()) {
+                QWidget::keyPressEvent(e);
+                return;
+            }
+            // 多选时不做波纹（逐个波纹会互相挤走），只有单选才接 Shift
+            const bool ripple = victims.size() == 1 && (e->modifiers() & Qt::ShiftModifier);
+            std::sort(victims.begin(), victims.end(), std::greater<int>());
+            for (int i : victims)
+                onDelete(i, ripple);
+            selSet.clear();
+            sel = -1;
+            e->accept();
+            update();
+            return;
+        }
+        if (e->key() == Qt::Key_Escape) {
+            selSet.clear();
+            sel = -1;
+            update();
             e->accept();
             return;
         }
         QWidget::keyPressEvent(e);
+    }
+
+    // ── 从这里接收从「效果插件」表拖来的效果（PR 里是把效果拖到时间轴）──
+    void dragEnterEvent(QDragEnterEvent *e) override {
+        if (e->mimeData()->hasFormat(QStringLiteral("application/x-apoe-fx")))
+            e->acceptProposedAction();
+        else
+            e->ignore();
+    }
+
+    void dragMoveEvent(QDragMoveEvent *e) override {
+        if (e->mimeData()->hasFormat(QStringLiteral("application/x-apoe-fx")))
+            e->acceptProposedAction();
+        else
+            e->ignore();
+    }
+
+    void dropEvent(QDropEvent *e) override {
+        const QString fmt = QStringLiteral("application/x-apoe-fx");
+        if (!tl || !onDropFx || !e->mimeData()->hasFormat(fmt)) {
+            e->ignore();
+            return;
+        }
+        const QPointF pos = e->position();
+        const double t = (pos.x() - headW) / pps;
+        const int V = vTracks();
+        const int row = (int)std::floor((pos.y() - rulerH) / trackH);
+        int hit = -1;
+        if (row >= 0 && row < V) {
+            const int track = V - 1 - row;
+            for (int i = 0; i < (int)tl->clips.size(); ++i) {
+                const auto &c = tl->clips[i];
+                if (c.deleted || c.track != track)
+                    continue;
+                if (t >= c.start - 0.0005 && t <= c.end + 0.0005) {
+                    hit = i;
+                    break;
+                }
+            }
+        }
+        if (hit < 0) {
+            // 落在轨道空白处：用当前选中的片段（多选也行）
+            std::vector<int> v(selSet.begin(), selSet.end());
+            if (v.empty() && sel >= 0)
+                v.push_back(sel);
+            const QByteArray payload = e->mimeData()->data(fmt);
+            for (int i : v)
+                onDropFx(i, std::string(payload.constData(), (size_t)payload.size()));
+            if (!v.empty()) {
+                e->acceptProposedAction();
+                update();
+            } else {
+                e->ignore();
+            }
+            return;
+        }
+        sel = hit;
+        const QByteArray payload = e->mimeData()->data(fmt);
+        onDropFx(hit, std::string(payload.constData(), (size_t)payload.size()));
+        e->acceptProposedAction();
+        update();
     }
 
     void wheelEvent(QWheelEvent *e) override {
@@ -471,6 +643,7 @@ private:
     bool hasProj_ = false;
     double pos_ = 0.0;
     int sel_ = -1;
+    std::set<int> selMulti_;  // 时间轴上的多选（效果控件里的"拖到这里"会作用到全部）
     bool playing_ = false;
     int previewW_ = 1280, previewH_ = 720;
 
@@ -586,6 +759,13 @@ private:
         fxTree_->setColumnWidth(1, 112);
         fxTree_->setColumnWidth(2, 58);
         fxTree_->header()->setStretchLastSection(false);
+        fxTree_->setAcceptDrops(true);
+        fxTree_->viewport()->setAcceptDrops(true);
+        fxTree_->installEventFilter(this);
+        fxTree_->viewport()->installEventFilter(this);
+        fxTree_->setContextMenuPolicy(Qt::CustomContextMenu);
+        connect(fxTree_, &QTreeWidget::customContextMenuRequested, this,
+                [this](const QPoint &p) { fxContextMenu(p); });
         ecDock->setWidget(fxTree_);
         ecDock->setMinimumWidth(340);
         addDockWidget(Qt::RightDockWidgetArea, ecDock);
@@ -599,6 +779,13 @@ private:
         tlv_->onSelect = [this](int idx) {
             sel_ = idx;
             fillEffectControls();
+        };
+        tlv_->onSelectMulti = [this](const std::set<int> &s) {
+            selMulti_ = s;
+            fillEffectControls();
+        };
+        tlv_->onDropFx = [this](int idx, const std::string &payload) {
+            addFxPayload(idx, payload);
         };
         tlv_->onEdit = [this](int idx, double oS, double oE, double nS, double nE) {
             commitTimeEdit(idx, oS, oE, nS, nE);
@@ -686,11 +873,31 @@ private:
         clip->addAction(QStringLiteral("选中上一个片段"), this, [this] { stepClip(-1); });
         clip->addAction(QStringLiteral("选中下一个片段"), this, [this] { stepClip(1); });
         clip->addSeparator();
-        QAction *delA = clip->addAction(QStringLiteral("删除片段"), this, [this] { deleteClip(sel_, false); });
+        QAction *delA = clip->addAction(QStringLiteral("删除片段"), this,
+                                       [this] { deleteSelectedClips(false); });
         delA->setShortcut(QKeySequence::Delete);
         QAction *ripA = clip->addAction(QStringLiteral("波纹删除片段"), this,
-                                        [this] { deleteClip(sel_, true); });
+                                        [this] { deleteSelectedClips(true); });
         ripA->setShortcut(QKeySequence(Qt::SHIFT | Qt::Key_Delete));
+        clip->addSeparator();
+        clip->addAction(QStringLiteral("全选片段"), this, [this] { selectAllClips(); });
+        QAction *lnkA = clip->addAction(QStringLiteral("链接 / 取消链接音频"), this, [this] {
+            if (!tlv_)
+                return;
+            tlv_->audioLinked = !tlv_->audioLinked;
+            tlv_->update();
+            statusBar()->showMessage(tlv_->audioLinked
+                                         ? QStringLiteral("音视频已链接：点视频会顺带选中对齐的音频")
+                                         : QStringLiteral("音视频已解绑：音频可以单独点选（Ctrl 多选）"));
+        });
+        lnkA->setCheckable(true);
+        lnkA->setChecked(true);
+        QObject::connect(lnkA, &QAction::toggled, this, [this](bool on) {
+            if (tlv_) {
+                tlv_->audioLinked = on;
+                tlv_->update();
+            }
+        });
 
         QMenu *seq = menuBar()->addMenu(QStringLiteral("序列项目"));
         auto *q = seq->addMenu(QStringLiteral("预览质量（节目面板）"));
@@ -757,12 +964,18 @@ private:
             statusLabel_->setText(QStringLiteral("载入失败"));
             return;
         }
+        // 侧车：片段上挂的效果插件（工程文件里没有这个概念）
+        {
+            std::string fxerr;
+            load_clip_fx(path_.toStdString(), tl, fxerr);
+        }
         {
             std::lock_guard<std::mutex> lk(wm_);
             tl_ = tl;
         }
         hasProj_ = true;
         sel_ = -1;
+        selMulti_.clear();
         pos_ = 0;
         // 换了工程，之前的编辑历史就没意义了，否则撤销会撤到另一个工程上
         undo_.clear();
@@ -872,6 +1085,47 @@ private:
             QStringLiteral("片段 %1：%2→%3s 改为 %4→%5s").arg(idx).arg(oS, 0, 'f', 2).arg(oE, 0, 'f', 2).arg(nS, 0, 'f', 2).arg(nE, 0, 'f', 2),
             4000);
         refreshEditUi();
+        requestFrame(true);
+    }
+
+    std::vector<int> selectedClips() const {
+        std::vector<int> v(selMulti_.begin(), selMulti_.end());
+        if (sel_ >= 0 && std::find(v.begin(), v.end(), sel_) == v.end())
+            v.push_back(sel_);
+        return v;
+    }
+
+    void selectAllClips() {
+        std::set<int> all;
+        for (int i = 0; i < (int)tl_.clips.size(); ++i)
+            if (!tl_.clips[i].deleted)
+                all.insert(i);
+        selMulti_ = all;
+        if (tlv_) {
+            tlv_->selSet = all;
+            tlv_->sel = -1;
+            tlv_->update();
+        }
+        fillEffectControls();
+        statusBar()->showMessage(QStringLiteral("已全选 %1 个片段").arg((int)all.size()));
+    }
+
+    void deleteSelectedClips(bool ripple) {
+        std::vector<int> v = selectedClips();
+        if (v.empty())
+            return;
+        const bool rp = ripple && v.size() == 1;
+        std::sort(v.begin(), v.end(), std::greater<int>());
+        for (int i : v)
+            deleteClip(i, rp);
+        selMulti_.clear();
+        sel_ = -1;
+        if (tlv_) {
+            tlv_->selSet.clear();
+            tlv_->sel = -1;
+            tlv_->update();
+        }
+        fillEffectControls();
         requestFrame(true);
     }
 
@@ -995,6 +1249,14 @@ private:
             return;
         }
         dirty_ = false;
+        // 效果插件不是 prproj 的一部分，跟着工程写一份侧车（<工程>.apoe-fx.ini）
+        {
+            std::string fxerr;
+            std::lock_guard<std::mutex> lk(wm_);
+            save_clip_fx(f.toStdString(), tl_, fxerr);
+            if (!fxerr.empty())
+                werr += (werr.empty() ? "" : "；") + fxerr;
+        }
         setWindowTitle(QStringLiteral("APOE 剪辑编辑器 — ") + QFileInfo(f).fileName());
         QString msg = QStringLiteral("已另存：\n%1\n\n改动片段 %2 个，删除 %3 个，写入补丁 %4 条。")
                           .arg(f)
@@ -1082,6 +1344,143 @@ private:
     }
 
     // ── 效果控件 ──
+    // ── 效果插件：拖放 / 移除 / 侧车 ──
+    static bool parseFxPayload(const std::string &ini, pr::AppliedFx &a) {
+        std::istringstream ss(ini);
+        std::string line;
+        while (std::getline(ss, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n'))
+                line.pop_back();
+            size_t eq = line.find('=');
+            if (eq == std::string::npos)
+                continue;
+            std::string k = line.substr(0, eq), v = line.substr(eq + 1);
+            if (k == "path")
+                a.plugin_path = v;
+            else if (k == "name")
+                a.plugin_name = v;
+            else if (k.rfind("param.", 0) == 0)
+                a.params.push_back({k.substr(6), v});
+        }
+        return !a.plugin_path.empty();
+    }
+
+    void saveSidecar() {
+        if (path_.isEmpty())
+            return;
+        std::string err;
+        std::lock_guard<std::mutex> lk(wm_);  // tl_ 被渲染线程读着，写侧车时别让它半改
+        save_clip_fx(path_.toStdString(), tl_, err);
+    }
+
+    void addFxPayload(int idx, const std::string &payload) {
+        if (idx < 0 || idx >= (int)tl_.clips.size())
+            return;
+        pr::AppliedFx a;
+        if (!parseFxPayload(payload, a))
+            return;
+        auto &c = tl_.clips[idx];
+        for (auto &e : c.fx)
+            if (e.plugin_path == a.plugin_path) {
+                statusBar()->showMessage(QStringLiteral("这一段已经挂过 %1")
+                                             .arg(QString::fromStdString(a.plugin_name)));
+                fillEffectControls();
+                return;
+            }
+        c.fx.push_back(a);
+        dirty_ = true;
+        saveSidecar();
+        fillEffectControls();
+        statusBar()->showMessage(QStringLiteral("已挂上 %1（%2 个参数）")
+                                     .arg(QString::fromStdString(
+                                         a.plugin_name.empty() ? a.plugin_path : a.plugin_name))
+                                     .arg((int)a.params.size()));
+    }
+
+    void addFxToSelection(const std::string &payload) {
+        std::set<int> targets = selMulti_;
+        if (sel_ >= 0)
+            targets.insert(sel_);
+        if (targets.empty()) {
+            statusBar()->showMessage(QStringLiteral("先在时间轴上选片段（Ctrl 点多选 / Shift 连选），再拖效果进来"));
+            return;
+        }
+        for (int i : targets)
+            addFxPayload(i, payload);
+    }
+
+    void fxContextMenu(const QPoint &p) {
+        QTreeWidgetItem *it = fxTree_->itemAt(p);
+        if (!it)
+            return;
+        QVariant d = it->data(0, Qt::UserRole);
+        if (!d.isValid())
+            return;
+        if (sel_ < 0 || sel_ >= (int)tl_.clips.size())
+            return;
+        int k = d.toInt();
+        QMenu m(this);
+        bool on = it->text(1) == QStringLiteral("启用");
+        QAction *tg = m.addAction(on ? QStringLiteral("停用") : QStringLiteral("启用"));
+        QAction *rm = m.addAction(QStringLiteral("从这个片段移除"));
+        m.addSeparator();
+        QAction *all = m.addAction(QStringLiteral("从所有选中片段移除"));
+        QAction *ch = m.exec(fxTree_->viewport()->mapToGlobal(p));
+        if (!ch)
+            return;
+        std::string targetPath;
+        {
+            auto &c = tl_.clips[sel_];
+            if (k >= 0 && k < (int)c.fx.size())
+                targetPath = c.fx[k].plugin_path;
+        }
+        if (ch == tg) {
+            auto &c = tl_.clips[sel_];
+            if (k >= 0 && k < (int)c.fx.size())
+                c.fx[k].enabled = !c.fx[k].enabled;
+        } else if (ch == rm) {
+            auto &c = tl_.clips[sel_];
+            if (k >= 0 && k < (int)c.fx.size())
+                c.fx.erase(c.fx.begin() + k);
+        } else if (ch == all && !targetPath.empty()) {
+            std::set<int> targets = selMulti_;
+            if (sel_ >= 0)
+                targets.insert(sel_);
+            for (int i : targets) {
+                auto &c = tl_.clips[i];
+                for (auto itr = c.fx.begin(); itr != c.fx.end();)
+                    itr = (itr->plugin_path == targetPath) ? c.fx.erase(itr) : itr + 1;
+            }
+        } else {
+            return;
+        }
+        dirty_ = true;
+        saveSidecar();
+        fillEffectControls();
+    }
+
+    bool eventFilter(QObject *obj, QEvent *ev) override {
+        if (fxTree_ && (obj == fxTree_ || obj == fxTree_->viewport())) {
+            const QString fmt = QStringLiteral("application/x-apoe-fx");
+            if (ev->type() == QEvent::DragEnter || ev->type() == QEvent::DragMove) {
+                auto *de = static_cast<QDragMoveEvent *>(ev);
+                if (de->mimeData() && de->mimeData()->hasFormat(fmt)) {
+                    de->acceptProposedAction();
+                    return true;
+                }
+            } else if (ev->type() == QEvent::Drop) {
+                auto *de = static_cast<QDropEvent *>(ev);
+                if (de->mimeData() && de->mimeData()->hasFormat(fmt)) {
+                    addFxToSelection(std::string(de->mimeData()->data(fmt).constData(),
+                                                 (size_t)de->mimeData()->data(fmt).size()));
+                    de->acceptProposedAction();
+                    return true;
+                }
+            }
+        }
+        return QMainWindow::eventFilter(obj, ev);
+    }
+
     void fillEffectControls() {
         fxTree_->clear();
         if (!hasProj_)
@@ -1147,7 +1546,32 @@ private:
         root->setText(1, QString("%1 → %2 s").arg(c.start, 0, 'f', 2).arg(c.end, 0, 'f', 2));
         if (c.speed != 100.0)
             root->setText(2, QString("变速 %1%").arg(c.speed, 0, 'f', 1));
-    }
+        // --- 已挂的效果插件（拖进来 / 右键启用移除）---
+        auto *fxRoot = new QTreeWidgetItem(fxTree_);
+        fxRoot->setText(0, QStringLiteral("效果插件"));
+        fxRoot->setForeground(0, QColor("#9cdcfe"));
+        fxRoot->setExpanded(true);
+        if (c.fx.empty()) {
+            auto *hint = new QTreeWidgetItem(fxRoot);
+            hint->setText(0, QStringLiteral("（把效果拖到这里，或拖到时间轴的片段上）"));
+            hint->setForeground(0, QColor("#6b6b6b"));
+        }
+        for (int k = 0; k < (int)c.fx.size(); ++k) {
+            const auto &a = c.fx[k];
+            auto *it = new QTreeWidgetItem(fxRoot);
+            it->setText(0, QString::fromStdString(a.plugin_name.empty() ? a.plugin_path : a.plugin_name));
+            it->setText(1, a.enabled ? QStringLiteral("启用") : QStringLiteral("停用"));
+            it->setData(0, Qt::UserRole, k);
+            it->setForeground(0, QColor(a.enabled ? "#e8e8e8" : "#6b6b6b"));
+            it->setToolTip(0, QString::fromStdString(a.plugin_path));
+            for (auto &kv : a.params) {
+                auto *pp = new QTreeWidgetItem(it);
+                pp->setText(0, QString::fromStdString(kv.first));
+                pp->setText(1, QString::fromStdString(kv.second));
+                pp->setForeground(0, QColor("#c8c8c8"));
+            }
+            it->setExpanded(true);
+        }
 
     // ── 渲染线程 ──
     void startWorker() {
@@ -1210,6 +1634,8 @@ private:
                 }
             }
         });
+    }
+
     }
 
     void stopWorker() {

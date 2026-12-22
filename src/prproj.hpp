@@ -47,6 +47,17 @@ struct ClipState {
     double opacity = 100.0;
 };
 
+// 编辑器里挂在这一段素材上的效果插件（不进 prproj —— 工程文件里没有这个概念，
+// 存在 .apoe-fx.ini 侧车里，见 editor/clip_fx.hpp）。
+// 真正跑像素的是 fx::Runtime 的全局效果链；这里记的是"哪一段素材挂了哪个效果 + 参数"，
+// 给效果控件面板显示、给以后按片段生效留数据。
+struct AppliedFx {
+    std::string plugin_path;
+    std::string plugin_name;
+    std::vector<std::pair<std::string, std::string>> params;
+    bool enabled = true;
+};
+
 struct Clip {
     int track = 0;          // 0 = V1 = 最底层
     double start = 0;       // 时间轴上的出现区间（秒）
@@ -88,6 +99,9 @@ struct Clip {
     bool has_audio = false;
     // 编辑器里被删掉（保存时从序列引用表摘除）。不物理移除，这样撤销只要清标记。
     bool deleted = false;
+
+    // 挂在编辑层面上的效果插件栈（只影响编辑器显示与侧车文件）
+    std::vector<AppliedFx> fx;
 
     double duration() const { return end > start ? end - start : 0.0; }
     std::string name() const { return base_name(local_path.empty() ? raw_path : local_path); }
