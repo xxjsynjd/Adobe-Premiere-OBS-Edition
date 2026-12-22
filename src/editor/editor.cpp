@@ -20,6 +20,7 @@
 #include <QDragMoveEvent>
 #include <QDropEvent>
 #include <QMimeData>
+#include <QShortcut>
 #include <QAction>
 #include <algorithm>
 #include <cmath>
@@ -41,6 +42,8 @@
 #include <QLabel>
 #include <QDrag>
 #include <QListWidget>
+#include <QRegularExpression>
+#include <QToolButton>
 #include <QPixmap>
 #include <QMainWindow>
 #include <QMenu>
@@ -700,6 +703,10 @@ private:
     TimelineView *tlv_ = nullptr;
     QTreeWidget *fxTree_ = nullptr;
     QListWidget *fxList_ = nullptr;
+    bool autoKey_ = false;      // 自动记录器：改参数就落关键帧
+    bool filling_ = false;      // 刷新效果控件时屏蔽 itemChanged
+    QToolButton *autoKeyBtn_ = nullptr;
+    QString curParamKey_;   // 效果控件里当前选中的参数（◀ ◆ ▶ 的作用对象）
     QLabel *tcLabel_ = nullptr;
     QLabel *statusLabel_ = nullptr;
     QSlider *scrub_ = nullptr;
@@ -829,9 +836,10 @@ private:
         fxTree_->setAlternatingRowColors(false);
         fxTree_->header()->setStretchLastSection(false);
         fxTree_->header()->setSectionResizeMode(QHeaderView::Interactive);
-        fxTree_->setColumnWidth(0, 158);
-        fxTree_->setColumnWidth(1, 112);
-        fxTree_->setColumnWidth(2, 58);
+        fxTree_->setColumnWidth(0, 160);
+        fxTree_->setColumnWidth(1, 116);
+        fxTree_->setColumnWidth(2, 62);
+        fxTree_->setTextElideMode(Qt::ElideRight);
         fxTree_->header()->setStretchLastSection(false);
         fxTree_->setAcceptDrops(true);
         fxTree_->viewport()->setAcceptDrops(true);
@@ -840,7 +848,75 @@ private:
         fxTree_->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(fxTree_, &QTreeWidget::customContextMenuRequested, this,
                 [this](const QPoint &p) { fxContextMenu(p); });
-        ecDock->setWidget(fxTree_);
+        connect(fxTree_, &QTreeWidget::currentItemChanged, this,
+                [this](QTreeWidgetItem *cur, QTreeWidgetItem *) {
+                    curParamKey_ = cur ? cur->data(0, Qt::UserRole + 1).toString() : QString();
+                    blog(LOG_INFO, "[apoe] 选中参数行: %s", curParamKey_.toUtf8().constData());
+                });
+        connect(fxTree_, &QTreeWidget::itemClicked, this,
+                [this](QTreeWidgetItem *it, int) {
+                    if (!it) return;
+                    curParamKey_ = it->data(0, Qt::UserRole + 1).toString();
+                    blog(LOG_INFO, "[apoe] itemClicked key=%s", curParamKey_.toUtf8().constData());
+                });
+        connect(fxTree_, &QTreeWidget::itemChanged, this,
+                [this](QTreeWidgetItem *it, int col) {
+                    if (col == 1)
+                        onParamEdited(it);
+                });
+        // 上面一条工具行：自动记录器（PR 那个红点）
+        auto *ecHost = new QWidget;
+        auto *ecV = new QVBoxLayout(ecHost);
+        ecV->setContentsMargins(0, 0, 0, 0);
+        ecV->setSpacing(0);
+        auto *ecBar = new QWidget;
+        auto *ecH = new QHBoxLayout(ecBar);
+        ecH->setContentsMargins(6, 3, 6, 3);
+        ecH->setSpacing(6);
+        autoKeyBtn_ = new QToolButton;
+        autoKeyBtn_->setText(QStringLiteral("● 自动记录"));
+        autoKeyBtn_->setCheckable(true);
+        autoKeyBtn_->setToolTip(QStringLiteral("打开后：改参数值就自动在当前时间打关键帧"));
+        autoKeyBtn_->setStyleSheet(
+            "QToolButton{color:#8a8a8a;background:transparent;border:1px solid #3a3a3a;"
+            "border-radius:3px;padding:2px 6px}"
+            "QToolButton:checked{color:#ff5f56;border-color:#7a3a36;background:#2c2326}");
+        connect(autoKeyBtn_, &QToolButton::toggled, this, [this](bool on) {
+            autoKey_ = on;
+            statusBar()->showMessage(on ? QStringLiteral("自动记录器：开 —— 改参数就落关键帧")
+                                        : QStringLiteral("自动记录器：关"),
+                                     4000);
+        });
+        ecH->addWidget(autoKeyBtn_);
+        auto mkKeyBtn = [&](const QString &txt, const QString &tip) {
+            auto *b = new QToolButton;
+            b->setText(txt);
+            b->setToolTip(tip);
+            b->setAutoRaise(true);
+            b->setFixedSize(24, 22);
+            b->setStyleSheet(
+                "QToolButton{color:#d0d0d0;border:1px solid #3a3a3a;border-radius:3px;"
+                "background:#262626}"
+                "QToolButton:hover{background:#3a3a3a}");
+            ecH->addWidget(b);
+            return b;
+        };
+        auto *btnPrev = mkKeyBtn(QStringLiteral("◀"), QStringLiteral("上一个关键帧"));
+        auto *btnKey = mkKeyBtn(QStringLiteral("◆"), QStringLiteral("在当前时间添加 / 删除关键帧"));
+        auto *btnNext = mkKeyBtn(QStringLiteral("▶"), QStringLiteral("下一个关键帧"));
+        // 键盘通道（平板的手指点按钮若被输入法层拦截，可用这三组快捷键）
+        new QShortcut(QKeySequence("Ctrl+Alt+K"), this, [this] { keyStepByUi(0); });
+        new QShortcut(QKeySequence("Ctrl+Alt+Comma"), this, [this] { keyStepByUi(-1); });
+        new QShortcut(QKeySequence("Ctrl+Alt+Period"), this, [this] { keyStepByUi(+1); });
+        connect(btnPrev, &QToolButton::clicked, this, [this] { keyStepByUi(-1); });
+        connect(btnKey, &QToolButton::clicked, this, [this] { keyStepByUi(0); });
+        connect(btnNext, &QToolButton::clicked, this, [this] { keyStepByUi(+1); });
+        auto *ecTip = new QLabel(QStringLiteral("选中参数行后生效"));
+        ecTip->setStyleSheet("color:#6f6f6f");
+        ecH->addWidget(ecTip, 1);
+        ecV->addWidget(ecBar);
+        ecV->addWidget(fxTree_, 1);
+        ecDock->setWidget(ecHost);
         ecDock->setMinimumWidth(340);
         addDockWidget(Qt::RightDockWidgetArea, ecDock);
 
@@ -1654,13 +1730,18 @@ private:
     }
 
     void fillEffectControls() {
+        filling_ = true;
+        fxTree_->blockSignals(true);
         fxTree_->clear();
-        if (!hasProj_)
+        if (!hasProj_) {
+            endFill();
             return;
+        }
         if (sel_ < 0 || sel_ >= (int)tl_.clips.size()) {
             auto *hint = new QTreeWidgetItem(fxTree_);
             hint->setText(0, QStringLiteral("在时间轴上点一个片段"));
             hint->setForeground(0, QColor("#6b6b6b"));
+            endFill();
             return;
         }
         const pr::Clip &c = tl_.clips[sel_];
@@ -1677,41 +1758,49 @@ private:
             it->setForeground(0, QColor("#bfbfbf"));
             return it;
         };
-        auto addParam = [&](QTreeWidgetItem *parent, const QString &name, const QString &val, int kf) {
+        // 参数行：名字 + 可编辑的当前值 + 关键帧数（◀ ◆ ▶ 按钮在面板工具行上，
+        // 作用于当前选中的这一行）
+        auto addParam = [&](QTreeWidgetItem *parent, const QString &key, const QString &name,
+                            const QString &val, int kf) {
             auto *it = new QTreeWidgetItem(parent);
             it->setText(0, name);
             it->setText(1, val);
+            it->setForeground(1, QColor("#dcdfe4"));
+            it->setFlags(it->flags() | Qt::ItemIsEditable);
+            it->setData(0, Qt::UserRole + 1, key);
             it->setText(2, kf > 0 ? QString("◆ %1").arg(kf) : QString("—"));
             it->setForeground(2, kf > 0 ? QColor("#e0c060") : QColor("#666666"));
+            it->setToolTip(2, QStringLiteral("点这一行，再用上面的 ◀ ◆ ▶ 打点/跳转"));
             return it;
         };
 
         auto *motion = addFx(QStringLiteral("运动"));
-        addParam(motion, QStringLiteral("位置"),
-                 QString("%1, %2").arg(st.pos_x, 0, 'f', 4).arg(st.pos_y, 0, 'f', 4),
+        addParam(motion, QStringLiteral("pos"), QStringLiteral("位置"),
+                 QString("%1, %2").arg(st.pos_x, 0, 'f', 3).arg(st.pos_y, 0, 'f', 3),
                  (int)c.anim_pos.size());
-        addParam(motion, QStringLiteral("缩放"), QString("%1%").arg(st.scale, 0, 'f', 2),
-                 (int)c.anim_scale.size());
-        addParam(motion, QStringLiteral("宽度"), QString("%1%").arg(st.scale_w, 0, 'f', 2),
-                 (int)c.anim_scale_w.size());
-        addParam(motion, QStringLiteral("旋转"), QString("%1°").arg(st.rotation, 0, 'f', 2),
-                 (int)c.anim_rotation.size());
-        addParam(motion, QStringLiteral("锚点"),
-                 QString("%1, %2").arg(st.anchor_x, 0, 'f', 4).arg(st.anchor_y, 0, 'f', 4),
+        addParam(motion, QStringLiteral("scale"), QStringLiteral("缩放"),
+                 QString("%1%").arg(st.scale, 0, 'f', 2), (int)c.anim_scale.size());
+        addParam(motion, QStringLiteral("scale_w"), QStringLiteral("宽度"),
+                 QString("%1%").arg(st.scale_w, 0, 'f', 2), (int)c.anim_scale_w.size());
+        addParam(motion, QStringLiteral("rotation"), QStringLiteral("旋转"),
+                 QString("%1°").arg(st.rotation, 0, 'f', 2), (int)c.anim_rotation.size());
+        addParam(motion, QStringLiteral("anchor"), QStringLiteral("锚点"),
+                 QString("%1, %2").arg(st.anchor_x, 0, 'f', 3).arg(st.anchor_y, 0, 'f', 3),
                  (int)c.anim_anchor.size());
         motion->setExpanded(true);
 
         auto *op = addFx(QStringLiteral("不透明度"));
-        addParam(op, QStringLiteral("不透明度"), QString("%1%").arg(st.opacity, 0, 'f', 1),
-                 (int)c.anim_opacity.size());
+        addParam(op, QStringLiteral("opacity"), QStringLiteral("不透明度"),
+                 QString("%1%").arg(st.opacity, 0, 'f', 1), (int)c.anim_opacity.size());
         op->setExpanded(true);
 
         if (!c.time_map.empty()) {
             auto *tr = addFx(QStringLiteral("时间重映射"));
             pr::ClipState unused;
             (void)unused;
-            addParam(tr, QStringLiteral("源时间"),
-                     QString("%1 s").arg(pr::source_time_at(c, pos_), 0, 'f', 4), (int)c.time_map.size());
+            addParam(tr, QStringLiteral("timewarp"), QStringLiteral("源时间"),
+                     QString("%1 s").arg(pr::source_time_at(c, pos_), 0, 'f', 4),
+                     (int)c.time_map.size());
         }
 
         // 片段基础信息挂在根节点第二列
@@ -1744,6 +1833,230 @@ private:
             }
             it->setExpanded(true);
         }
+        // 刷新后把当前参数行选回去（◀ ◆ ▶ 要接着作用于同一行）
+        if (!curParamKey_.isEmpty()) {
+            for (int i = 0; i < fxTree_->topLevelItemCount(); ++i) {
+                QTreeWidgetItem *top = fxTree_->topLevelItem(i);
+                if (!top)
+                    continue;
+                for (int j = 0; j < top->childCount(); ++j) {
+                    QTreeWidgetItem *ch = top->child(j);
+                    if (ch && ch->data(0, Qt::UserRole + 1).toString() == curParamKey_) {
+                        fxTree_->setCurrentItem(ch);
+                        break;
+                    }
+                }
+            }
+        }
+        endFill();
+    }
+
+    void endFill() {
+        fxTree_->blockSignals(false);
+        filling_ = false;
+    }
+
+    // ── 参数 / 关键帧 ──
+    pr::Anim *animPtr(pr::Clip &c, const QString &key) {
+        if (key == QStringLiteral("pos")) return &c.anim_pos;
+        if (key == QStringLiteral("anchor")) return &c.anim_anchor;
+        if (key == QStringLiteral("scale")) return &c.anim_scale;
+        if (key == QStringLiteral("scale_w")) return &c.anim_scale_w;
+        if (key == QStringLiteral("rotation")) return &c.anim_rotation;
+        if (key == QStringLiteral("opacity")) return &c.anim_opacity;
+        if (key == QStringLiteral("timewarp")) return &c.time_map;
+        return nullptr;
+    }
+    static bool isPairKey(const QString &key) {
+        return key == QStringLiteral("pos") || key == QStringLiteral("anchor");
+    }
+    void setStaticPair(pr::Clip &c, const QString &key, double a, double b) {
+        if (key == QStringLiteral("pos")) { c.pos_x = a; c.pos_y = b; }
+        else if (key == QStringLiteral("anchor")) { c.anchor_x = a; c.anchor_y = b; }
+    }
+    void setStaticScalar(pr::Clip &c, const QString &key, double v) {
+        if (key == QStringLiteral("scale")) c.scale = v;
+        else if (key == QStringLiteral("scale_w")) c.scale_w = v;
+        else if (key == QStringLiteral("rotation")) c.rotation = v;
+        else if (key == QStringLiteral("opacity")) c.opacity = v;
+    }
+    void currentValue(const pr::Clip &c, const QString &key, double &a, double &b) {
+        pr::ClipState st = pr::state_at(c, pos_);
+        if (key == QStringLiteral("pos")) { a = st.pos_x; b = st.pos_y; }
+        else if (key == QStringLiteral("anchor")) { a = st.anchor_x; b = st.anchor_y; }
+        else if (key == QStringLiteral("scale")) { a = st.scale; b = 0; }
+        else if (key == QStringLiteral("scale_w")) { a = st.scale_w; b = 0; }
+        else if (key == QStringLiteral("rotation")) { a = st.rotation; b = 0; }
+        else if (key == QStringLiteral("opacity")) { a = st.opacity; b = 0; }
+        else if (key == QStringLiteral("timewarp")) { a = pr::source_time_at(c, pos_); b = 0; }
+        else { a = b = 0; }
+    }
+    double relTime(const pr::Clip &c) {
+        return qBound(0.0, pos_ - c.start, qMax(0.001, c.end - c.start));
+    }
+    // remove=true 删掉当前位置的 key；否则插入/更新
+    bool upsertKey(int idx, const QString &key, double a, double b, bool remove) {
+        if (idx < 0 || idx >= (int)tl_.clips.size())
+            return false;
+        auto &c = tl_.clips[idx];
+        pr::Anim *anim = animPtr(c, key);
+        if (!anim)
+            return false;
+        const double rel = relTime(c);
+        auto it = std::find_if(anim->keys.begin(), anim->keys.end(),
+                               [&](const pr::Key &k) { return qAbs(k.t - rel) < 1e-3; });
+        if (remove) {
+            if (it == anim->keys.end())
+                return false;
+            anim->keys.erase(it);
+        } else if (it != anim->keys.end()) {
+            it->v = a;
+            it->v2 = b;
+        } else {
+            pr::Key k;
+            k.t = rel;
+            k.v = a;
+            k.v2 = b;
+            anim->keys.push_back(k);
+            std::sort(anim->keys.begin(), anim->keys.end(),
+                      [](const pr::Key &x, const pr::Key &y) { return x.t < y.t; });
+        }
+        dirty_ = true;
+        return true;
+    }
+    bool hasKeyHere(const pr::Clip &c, const QString &key) {
+        pr::Clip *pc = const_cast<pr::Clip *>(&c);
+        pr::Anim *anim = animPtr(*pc, key);
+        if (!anim)
+            return false;
+        const double rel = qBound(0.0, pos_ - c.start, qMax(0.001, c.end - c.start));
+        for (const auto &k : anim->keys)
+            if (qAbs(k.t - rel) < 1e-3)
+                return true;
+        return false;
+    }
+    // 工具行上的 ◀ ◆ ▶：dir=-1 上一个、0 添加/删除、+1 下一个
+    void keyStepByUi(int dir) {
+        blog(LOG_INFO, "[apoe] 三键按下 dir=%d key=%s sel=%d", dir, curParamKey_.toUtf8().constData(), sel_);
+        if (sel_ < 0 || sel_ >= (int)tl_.clips.size()) {
+            statusBar()->showMessage(QStringLiteral("先在时间轴上点一个片段"), 3000);
+            return;
+        }
+        if (curParamKey_.isEmpty()) {
+            statusBar()->showMessage(
+                QStringLiteral("先在效果控件里点一行参数（位置/缩放/旋转…），按钮对标它生效"), 4000);
+            return;
+        }
+        if (dir == 0)
+            keyToggle(sel_, curParamKey_);
+        else
+            keyStep(sel_, curParamKey_, dir);
+    }
+
+    // ◀ ▶：跳到该参数的上/下一个关键帧
+    void keyStep(int idx, const QString &key, int dir) {
+        if (idx < 0 || idx >= (int)tl_.clips.size())
+            return;
+        auto &c = tl_.clips[idx];
+        pr::Anim *anim = animPtr(c, key);
+        if (!anim || anim->keys.empty()) {
+            statusBar()->showMessage(QStringLiteral("这个参数还没有关键帧：点 ◆ 打第一个"), 4000);
+            return;
+        }
+        const double rel = relTime(c);
+        const pr::Key *best = nullptr;
+        for (const auto &k : anim->keys) {
+            if (dir > 0 && k.t > rel + 1e-3 && (!best || k.t < best->t)) best = &k;
+            if (dir < 0 && k.t < rel - 1e-3 && (!best || k.t > best->t)) best = &k;
+        }
+        if (!best) {
+            statusBar()->showMessage(dir > 0 ? QStringLiteral("已经是最后一个关键帧")
+                                             : QStringLiteral("已经是第一个关键帧"), 3000);
+            return;
+        }
+        seek(c.start + best->t);
+    }
+    // ◆：当前位置有就删，没有就加
+    void keyToggle(int idx, const QString &key) {
+        blog(LOG_INFO, "[apoe] keyToggle idx=%d key=%s", idx, key.toUtf8().constData());
+        if (idx < 0 || idx >= (int)tl_.clips.size())
+            return;
+        auto &c = tl_.clips[idx];
+        if (!animPtr(c, key))
+            return;
+        if (hasKeyHere(c, key)) {
+            upsertKey(idx, key, 0, 0, true);
+            statusBar()->showMessage(QStringLiteral("已删除当前时间的关键帧"), 3000);
+        } else {
+            double a = 0, b = 0;
+            currentValue(c, key, a, b);
+            upsertKey(idx, key, a, b, false);
+            int n = (int)animPtr(c, key)->keys.size();
+            statusBar()->showMessage(QStringLiteral("已添加关键帧（该参数共 %1 个）").arg(n), 3000);
+        }
+        fillEffectControls();
+        requestFrame(true);
+        tlv_->update();
+    }
+    // 值被编辑：有关键帧或自动记录器开着 -> 落关键帧，否则改静态值
+    void onParamEdited(QTreeWidgetItem *it) {
+        if (filling_ || !it || sel_ < 0 || sel_ >= (int)tl_.clips.size())
+            return;
+        const QString key = it->data(0, Qt::UserRole + 1).toString();
+        if (key.isEmpty())
+            return;
+        auto &c = tl_.clips[sel_];
+        pr::Anim *anim = animPtr(c, key);
+        if (!anim)
+            return;
+        QRegularExpression re(QStringLiteral("-?\d+(?:\.\d+)?"));
+        auto ms = re.globalMatch(it->text(1));
+        std::vector<double> nums;
+        while (ms.hasNext())
+            nums.push_back(ms.next().captured(0).toDouble());
+        if (nums.empty())
+            return;
+        const double a = nums[0];
+        const double b = nums.size() > 1 ? nums[1] : 0.0;
+        if (!anim->keys.empty() || autoKey_) {
+            upsertKey(sel_, key, a, b, false);
+        } else if (isPairKey(key)) {
+            setStaticPair(c, key, a, b);
+            dirty_ = true;
+        } else {
+            setStaticScalar(c, key, a);
+            dirty_ = true;
+        }
+        fillEffectControls();
+        requestFrame(true);
+        tlv_->update();
+    }
+    // 参数行右侧的三个按钮
+    QWidget *makeParamKeys(const QString &key) {
+        auto *w = new QWidget;
+        auto *h = new QHBoxLayout(w);
+        h->setContentsMargins(0, 0, 2, 0);
+        h->setSpacing(1);
+        auto mk = [&](const QString &txt, const QString &tip) {
+            auto *b = new QToolButton(w);
+            b->setText(txt);
+            b->setToolTip(tip);
+            b->setAutoRaise(true);
+            b->setFixedSize(20, 18);
+            b->setStyleSheet(
+                "QToolButton{color:#c8c8c8;border:none;background:transparent}"
+                "QToolButton:hover{background:#3a3a3a;border-radius:3px}");
+            h->addWidget(b);
+            return b;
+        };
+        auto *prev = mk(QStringLiteral("◀"), QStringLiteral("上一个关键帧"));
+        auto *kf = mk(QStringLiteral("◆"), QStringLiteral("添加 / 删除当前时间的关键帧"));
+        auto *next = mk(QStringLiteral("▶"), QStringLiteral("下一个关键帧"));
+        h->addStretch(1);
+        connect(prev, &QToolButton::clicked, this, [this, key] { keyStep(sel_, key, -1); });
+        connect(kf, &QToolButton::clicked, this, [this, key] { keyToggle(sel_, key); });
+        connect(next, &QToolButton::clicked, this, [this, key] { keyStep(sel_, key, +1); });
+        return w;
     }
 
     // ── 渲染线程 ──
