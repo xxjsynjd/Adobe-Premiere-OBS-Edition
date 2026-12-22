@@ -11,6 +11,7 @@
 #include <obs-module.h>
 
 #include "../compose.hpp"
+#include "onnx_panel.hpp"
 
 #include <QAction>
 #include <QActionGroup>
@@ -484,6 +485,7 @@ private:
     };
     std::vector<Cmd> undo_, redo_;
     QAction *undoAct_ = nullptr, *redoAct_ = nullptr;
+    QDockWidget *ecDock_ = nullptr;
     bool dirty_ = false;
 
     // ── 渲染线程 ──
@@ -571,6 +573,7 @@ private:
 
         // 右：效果控件
         auto *ecDock = new QDockWidget(QStringLiteral("效果控件"), this);
+        ecDock_ = ecDock;
         fxTree_ = new QTreeWidget;
         fxTree_->setColumnCount(3);
         fxTree_->setHeaderLabels({QStringLiteral("参数"), QStringLiteral("当前值"), QStringLiteral("关键帧")});
@@ -606,6 +609,33 @@ private:
         tlDock->setWidget(scroll);
         addDockWidget(Qt::BottomDockWidgetArea, tlDock);
         tlDock->setMinimumHeight(280);
+
+        // 右下方：ONNX 推理（GPU 后端：CUDA / TensorRT / DirectML）
+        auto *onnxDock = new QDockWidget(QStringLiteral("ONNX 推理"), this);
+        auto grab = [this](QImage &out) -> bool {
+            if (!hasProj_)
+                return false;
+            std::vector<uint8_t> buf;
+            std::string err;
+            pr::ComposeOpts co;
+            co.canvas_w = 0;
+            co.canvas_h = 0;
+            co.proxy_dir = proxy_dir_.toStdString();
+            if (!pr::compose_frame(tl_, pos_, co, buf, err))
+                return false;
+            QImage img((const uchar *)buf.data(), tl_.width, tl_.height, tl_.width * 4,
+                       QImage::Format_RGBA8888);
+            // 推理不需要原分辨率，4K 直接丢给模型只会白烧一遍显存
+            if (img.width() > 1280)
+                img = img.scaledToWidth(1280, Qt::FastTransformation);
+            out = img.copy();
+            return !out.isNull();
+        };
+        onnxDock->setWidget(apoe::editor::make_onnx_panel(onnxDock, grab));
+        addDockWidget(Qt::RightDockWidgetArea, onnxDock);
+        onnxDock->setMinimumWidth(320);
+        if (ecDock_)
+            tabifyDockWidget(ecDock_, onnxDock);
     }
 
     void buildMenus() {

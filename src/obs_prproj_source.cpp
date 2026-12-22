@@ -33,6 +33,8 @@
 
 #include "compose.hpp"
 #include "decoder.hpp"
+#include "onnx/onnx_stage.hpp"
+#include "onnx/onnx_cfg_file.hpp"
 #include "prproj.hpp"
 
 #define SRC_ID "prproj_timeline"
@@ -505,6 +507,18 @@ static void sync_layers(PrSource *s) {
 }
 
 // 纹理上传（尺寸变了就重建）
+// ── ONNX 逐帧处理 ──
+// 两处调用点：pump_video（解码后，tick 线程）和 pr_render（上传纹理前，render 线程）。
+// 关闭时这里只是一次原子判断，别加任何会分配内存的代码。
+static inline void onnx_touch(pr::Frame &f, apoe::onnx::Stage at) {
+    auto &rt = apoe::onnx::Runtime::get();
+    if (!rt.active_for(at))
+        return;
+    if (f.rgba.empty() || f.w <= 0 || f.h <= 0)
+        return;
+    rt.process(f.rgba.data(), f.w, f.h, at, nullptr);
+}
+
 static void upload_layer_texture(VideoLayer *l, pr::Frame &f) {
     // 只在 pr_render 里调用：那里本来就在 graphics 上下文中
     if (!l->tex || l->tex_w != f.w || l->tex_h != f.h) {
@@ -635,6 +649,7 @@ static void pump_video(PrSource *s) {
                 l->pend = std::move(f);
                 l->pend_pl = pl;
                 l->has_pend = true;
+                onnx_touch(l->pend, apoe::onnx::Stage::Decode);
             }
             request_dynamic_layer(s, l.get());
             continue;
@@ -661,6 +676,7 @@ static void pump_video(PrSource *s) {
         l->pend = std::move(f);
         l->pend_pl = l->pl;
         l->has_pend = true;
+        onnx_touch(l->pend, apoe::onnx::Stage::Decode);
         l->last_upd = (int64_t)os_gettime_ns();
         --budget;
     }
@@ -843,10 +859,32 @@ static void pr_update(void *data, obs_data_t *settings) {
         do_load(s);
 }
 
+// 启动时把上次保存的 ONNX 配置装回去。
+// 只在第一次 create 时做（多个源共用一份全局会话），失败就静默降级成"关闭"。
+static void onnx_boot_once() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        apoe::onnx::Cfg cfg;
+        std::string err;
+        std::string path = apoe::onnx::default_cfg_path();
+        if (!apoe::onnx::load_cfg(path, cfg, err))
+            return;
+        if (cfg.stage == apoe::onnx::Stage::Off || cfg.model_path.empty())
+            return;
+        std::string e2;
+        if (!apoe::onnx::Runtime::get().configure(cfg, e2))
+            blog(LOG_WARNING, "[apoe-onnx] 配置里的模型加载失败: %s", e2.c_str());
+        else
+            blog(LOG_INFO, "[apoe-onnx] 已启用（%s，%s）", apoe::onnx::stage_name(cfg.stage),
+                 apoe::onnx::Runtime::get().stats().provider.c_str());
+    });
+}
+
 static void *pr_create(obs_data_t *settings, obs_source_t *source) {
     auto *s = new PrSource();
     s->source = source;
     s->last_tick_ns = os_gettime_ns();
+    onnx_boot_once();
     pr_update(s, settings);
     s->ath = std::thread(audio_thread_main, s);
     return s;
@@ -949,6 +987,7 @@ static void pr_render(void *data, gs_effect_t *effect) {
             // 纹理上传放在这里：render 有 graphics 上下文，纹理才真正生效
             if (l->has_pend) {
                 l->pl = l->pend_pl;
+                onnx_touch(l->pend, apoe::onnx::Stage::Render);
                 upload_layer_texture(l.get(), l->pend);
                 l->has_pend = false;
             }

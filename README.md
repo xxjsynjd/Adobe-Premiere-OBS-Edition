@@ -287,3 +287,45 @@ prproj_render proj.prproj --delete 6 --ripple --save out.prproj
 - 图层的增删、转场、效果参数的关键帧编辑（只读展示）；
 - 剪辑点吸附、多选、复制粘贴；
 - 保存默认另存副本，暂不覆盖原工程。
+
+## 1.4.0 · ONNX 推理进管线（抠像 / 滤镜，可用 GPU）
+
+面板上点一下跑一帧只是验证；这一版把它接到**真的解码和渲染路径**上，并且能吃 GPU。
+
+### 两个挂载点
+| 阶段 | 在哪一步跑 | 适合 |
+|---|---|---|
+| 解码后 `Decode` | 每层解出来的 RGBA 帧，进合成之前 | 逐层处理（某几层要抠像/风格化） |
+| 渲染时 `Render` | 合成后、贴到画布纹理之前的那一帧 | 整幅画面统一处理，代价最低 |
+| 两者 `Both` | 上面两处都跑 | 调试 / 双层模型叠加 |
+
+### 两种输出玩法
+- **mask（alpha）**：单通道输出当透明度，按「混回强度」写进 alpha 通道 → 抠像/去背景类模型（RVM、MODNet、BackgroundMatting 等）；
+- **RGB 滤镜**：模型输出 3 通道时勾「RGB 输出」→ 超分、降噪、风格化直接换掉画面颜色。
+
+### GPU
+- Provider 可选 `自动 / CPU / CUDA / TensorRT / DirectML`；**自动**按 TensorRT → CUDA →（Windows）DirectML 顺序试，谁挂上算谁，全挂不上就老实回 CPU，不会崩也不会卡住渲染。
+- 插件**不链接** onnxruntime：启动时按 `APOE_ORT_DLL` → `onnxruntime.dll` / `libonnxruntime.so` 的顺序现找库。没装 ORT 的机器照常启动，只是面板按钮变灰。
+- 用 GPU 要换 onnxruntime 的 **GPU 版**：除了主库，还得有 `onnxruntime_providers_cuda.dll`（Windows）/ `libonnxruntime_providers_cuda.so`（Linux）跟对应 CUDA、cuDNN。缺了会自动跳过，日志里不会再刷一片红。
+
+### 不拖慢预览的三道闸
+1. **每 N 帧**跑一次，中间帧复用上次结果（默认 2）；
+2. **长边上限**：先把帧缩到 512 再喂模型，输出再缩回原尺寸（默认 512）；
+3. **连续 8 次推理失败自动停用**，不让一个坏模型把 OBS 拖死。
+
+### 面板
+`视图 → 停靠窗口 → ONNX 推理`：环境探测（版本 / 可用 provider）→ 选模型 → 选设备和线程 → 加载（显示输入输出名、形状、dtype、是否动态，以及实际挂上的 provider）→「管线里使用」组（阶段 / 每 N 帧 / 长边 / 混回强度 / alpha / RGB）→「应用并启用」→ 状态行（后端、已处理、跳过、最近耗时、均值、失败数，700ms 刷新）。
+
+配置同时落盘，插件本体（不是 Qt 面板那侧）直接读同一份：`$APOE_ONNX_CFG` > `obs-studio/plugin_config/obs-prproj-source/onnx.ini`（Windows `%APPDATA%`）> `~/.config/...`。
+
+### 部署与编译
+```bash
+# 只想要 CPU：把 onnxruntime 解压出的 lib 丢到系统库路径或设环境变量
+export APOE_ORT_DLL=/opt/onnxruntime/lib/libonnxruntime.so
+# 编译时只要头文件在，就启用 ONNX；没有头就编成 stub（GUI 仍在，按钮不可用）
+third_party/onnxruntime/include/onnxruntime_cxx_api.h
+```
+Windows 把 `onnxruntime.dll` 放到 `obs64.exe` 同级即可；用 GPU 版时把 `onnxruntime_providers_*.dll` 一起放过去。
+
+### 实测
+云主机 Ubuntu 22.04 + ORT 1.22：`fake_matting.onnx`（1×3×64×96 → 1×1×64×96）单帧 0.17–0.30ms，mask 均值 0.6000 与 Python onnxruntime 完全一致；`id.onnx` 在 Auto/CUDA/TensorRT/DirectML 四种选择下都正确回退到 CPU 并出结果（本机无 GPU）。
