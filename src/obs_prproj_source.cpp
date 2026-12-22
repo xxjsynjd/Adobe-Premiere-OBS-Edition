@@ -7,7 +7,8 @@
 // 结构：
 //   tick   —— 推进播放时钟；进出片段的窗口时启停该层的解码器；抓新帧上传纹理；混音频
 //   render —— 黑底 + 按轨道从 V1 往上逐层 obs_source_draw
-//   audio  —— 每个音频片段一个 ffmpeg 子进程（-re 限速），按窗口叠加后整帧输出
+//   audio  —— 独立音频泵线程：每个音频片段一个 ffmpeg 子进程（预读 1 秒入环），
+//             按 48k 样本数每 20ms 匀速出音；时间轴由音频时钟驱动，画面卡成 PPT 也不断音
 #include <obs-module.h>
 #include <graphics/graphics.h>
 #include <util/platform.h>
@@ -23,6 +24,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -108,7 +110,7 @@ static void vlayer_worker(VideoLayer *l);  // 前向声明：动态层创建时�
 
 // 全局解码闸门：4K 工程 16 层同时解会把 CPU 吃干净，音频子进程抢不到时间片就断续。
 // 限住并发，宁可画面更卡，也要让音频线程有饭吃。
-constexpr int MAX_CONCURRENT_DECODE = 3;
+constexpr int MAX_CONCURRENT_DECODE = 2;
 std::mutex g_dec_mu;
 std::condition_variable g_dec_cv;
 int g_dec_running = 0;
@@ -167,20 +169,28 @@ struct PrSource {
     std::string project_path, media_root, canvas_str;
     std::string proxy_dir;      // 代理剪辑目录
     bool use_proxy = false;     // 代理剪辑开关
-    bool loop = true;
+    std::atomic<bool> loop{true};
 
     int canvas_w = 1920, canvas_h = 1080;
     double fps = 30.0;
 
-    bool playing = true;
+    std::atomic<bool> playing{true};
+    std::atomic<bool> active{false};
     double pos = 0.0;
     uint64_t last_tick_ns = 0;
+
+    // ── 音频独立泵（关键：永不和视频渲染抢锁）──
+    std::mutex amu;                  // 只保护 alayers + 音频侧的 ring 读写
+    std::atomic<double> apos{0.0};    // 音频主时钟：按 48k 样本数匀速推进
+    std::atomic<uint64_t> agen{0};    // seek 代数（变了就让音频泵重建层）
+    std::atomic<bool> aquit{false};
+    std::thread ath;
+    std::vector<pr::AudioClip> aclips;   // 音频片段快照（amu 保护，音频线程只读它）
+    std::atomic<double> aduration{0.0};
 
     std::vector<std::unique_ptr<VideoLayer>> vlayers;
     std::vector<std::unique_ptr<AudioLayer>> alayers;
 
-    // 音频输出缓冲
-    std::vector<float> mix_l, mix_r;
 };
 
 // ───────────────────────── 工具 ─────────────────────────
@@ -201,6 +211,14 @@ static void destroy_video_layers(PrSource *s) {
 }
 
 static void destroy_audio_layers(PrSource *s) {
+    std::lock_guard<std::mutex> lk(s->amu);
+    for (auto &a : s->alayers)
+        a->kill_proc();
+    s->alayers.clear();
+}
+
+// 调用方必须已持有 s->amu
+static void kill_audio_layers_locked(PrSource *s) {
     for (auto &a : s->alayers)
         a->kill_proc();
     s->alayers.clear();
@@ -210,23 +228,25 @@ static void seek_to(PrSource *s, double t) {
     destroy_video_layers(s);
     destroy_audio_layers(s);
     s->pos = t;
+    s->apos.store(t > 0 ? t : 0.0);
+    s->agen.fetch_add(1);
     s->last_tick_ns = os_gettime_ns();
 }
 
-static bool start_audio_layer(PrSource *s, int idx) {
+static bool start_audio_layer(PrSource *s, int idx, double t) {
     const pr::AudioClip &a = s->tl.audio_clips[idx];
     if (a.local_path.empty() || a.muted)
         return false;
-    double in = a.in_point + (s->pos - a.start);
+    double in = a.in_point + (t - a.start);
     if (in < 0)
         in = 0;
-    double dur = a.end - std::max(a.start, s->pos);
+    double dur = a.end - std::max(a.start, t);
     if (dur <= 0.02)
         return false;
 
     char cmd[4096];
     snprintf(cmd, sizeof(cmd),
-             "ffmpeg -nostdin -v error -hide_banner -re -ss %.4f -i '%s' -t %.4f -vn -sn -dn "
+             "ffmpeg -nostdin -v error -hide_banner -ss %.4f -i '%s' -t %.4f -vn -sn -dn "
              "-f f32le -ar %d -ac %d -",
              in, a.local_path.c_str(), dur, AUDIO_RATE, AUDIO_CH);
 
@@ -241,6 +261,7 @@ static bool start_audio_layer(PrSource *s, int idx) {
     }
     if (pid == 0) {
         setpgid(0, 0);
+        setpriority(PRIO_PROCESS, 0, -5);  // 没权限就忽略：音频永远优先于画面
         dup2(fds[1], STDOUT_FILENO);
         close(fds[0]);
         close(fds[1]);
@@ -265,15 +286,18 @@ static bool start_audio_layer(PrSource *s, int idx) {
     return true;
 }
 
-// 把子进程已产出的样本读进 ring
-static void pump_audio(AudioLayer *a) {
+// 把子进程已产出的样本读进 ring（有背压：最多预读 keep_samples 个采样）
+static void pump_audio(AudioLayer *a, size_t keep_samples) {
     if (a->fd < 0)
         return;
-    float buf[4096];
+    float buf[8192];
+    const size_t cap = keep_samples * AUDIO_CH;
     for (;;) {
+        if (a->ring.size() - a->rd >= cap)
+            break;
         ssize_t n = read(a->fd, buf, sizeof(buf));
         if (n > 0) {
-            a->ring.insert(a->ring.end(), buf, buf + n / sizeof(float));
+            a->ring.insert(a->ring.end(), buf, buf + n / (ssize_t)sizeof(float));
             continue;
         }
         break;
@@ -347,6 +371,15 @@ static void do_load(PrSource *s) {
     s->pos = 0;
     s->playing = true;
     s->last_tick_ns = os_gettime_ns();
+    {
+        // 音频侧快照：音频线程只读它，绝不碰 s->tl（那是 s->mu 的地盘）
+        std::lock_guard<std::mutex> lk(s->amu);
+        kill_audio_layers_locked(s);
+        s->aclips = s->tl.audio_clips;
+        s->aduration.store(s->tl.duration);
+        s->apos.store(0.0);
+    }
+    s->agen.fetch_add(1);
     blog(LOG_INFO, "[prproj] 载入 %s：%dx%d @ %.3ffps，%.2fs，%zu 片段",
          s->project_path.c_str(), s->tl.width, s->tl.height, s->fps, s->tl.duration,
          s->tl.clips.size());
@@ -369,23 +402,9 @@ static void sync_layers(PrSource *s) {
             ++it;
         }
     }
-    for (auto it = s->alayers.begin(); it != s->alayers.end();) {
-        if (t < (*it)->start - 0.001 || t >= (*it)->end) {
-            (*it)->kill_proc();
-            it = s->alayers.erase(it);
-        } else {
-            ++it;
-        }
-    }
 
     auto has_v = [&](int idx) {
         for (auto &l : s->vlayers)
-            if (l->clip_idx == idx)
-                return true;
-        return false;
-    };
-    auto has_a = [&](int idx) {
-        for (auto &l : s->alayers)
             if (l->clip_idx == idx)
                 return true;
         return false;
@@ -434,16 +453,6 @@ static void sync_layers(PrSource *s) {
             continue;
         }
         s->vlayers.push_back(std::move(layer));
-    }
-
-    // 音频
-    for (size_t i = 0; i < s->tl.audio_clips.size(); ++i) {
-        const pr::AudioClip &a = s->tl.audio_clips[i];
-        if (t < a.start || t >= a.end || a.local_path.empty() || a.muted)
-            continue;
-        if (has_a((int)i))
-            continue;
-        start_audio_layer(s, (int)i);
     }
 
     // 按轨道排序，保证 V1 在底下
@@ -591,54 +600,149 @@ static void pump_video(PrSource *s) {
     }
 }
 
-// 混音并输出
-static void pump_audio_mix(PrSource *s, float seconds) {
-    if (s->alayers.empty())
-        return;
-    int frames = (int)lround(seconds * AUDIO_RATE);
-    if (frames <= 0)
-        return;
-    if (frames > AUDIO_RATE)  // 卡顿时最多补 1 秒
-        frames = AUDIO_RATE;
-
-    s->mix_l.assign(frames, 0.0f);
-    s->mix_r.assign(frames, 0.0f);
-
-    bool any = false;
-    for (auto &a : s->alayers) {
-        pump_audio(a.get());
-        if (a->rd >= a->ring.size())
-            continue;
-        size_t avail = (a->ring.size() - a->rd) / AUDIO_CH;
-        size_t n = std::min((size_t)frames, avail);
-        for (size_t i = 0; i < n; ++i) {
-            float l = a->ring[a->rd + i * 2 + 0];
-            float r = a->ring[a->rd + i * 2 + 1];
-            s->mix_l[i] += l;
-            s->mix_r[i] += r;
+// ── 音频泵 ───────────────────────────────────────────
+// 独立线程按 48k 采样数匀速出音，20ms 一块，只拿 amu 这把细锁。
+// 视频那边再怎么卡（4K 一帧好几秒），声音也不会断——这是 Kdenlive 那套做法的核心。
+//
+// 调用方必须已持有 s->amu
+static void sync_audio_layers_locked(PrSource *s, double t) {
+    for (auto it = s->alayers.begin(); it != s->alayers.end();) {
+        if (t < (*it)->start - 0.001 || t >= (*it)->end) {
+            (*it)->kill_proc();
+            it = s->alayers.erase(it);
+        } else {
+            ++it;
         }
-        a->rd += n * AUDIO_CH;
-        if (n)
-            any = true;
-        pump_audio(a.get());
     }
-    // 欠载也照样输出（全 0 的帧），保持音频时间线连续；
-    // 直接 return 会让 OBS 把它当成断流，听起来就是"一会儿有一会儿没"
-
-    for (int i = 0; i < frames; ++i) {
-        s->mix_l[i] = std::max(-1.0f, std::min(1.0f, s->mix_l[i]));
-        s->mix_r[i] = std::max(-1.0f, std::min(1.0f, s->mix_r[i]));
+    for (size_t i = 0; i < s->aclips.size(); ++i) {
+        const pr::AudioClip &a = s->aclips[i];
+        if (t < a.start || t >= a.end || a.local_path.empty() || a.muted)
+            continue;
+        bool have = false;
+        for (auto &l : s->alayers)
+            if (l->clip_idx == (int)i)
+                have = true;
+        if (have)
+            continue;
+        start_audio_layer(s, (int)i, t);
     }
+}
 
-    obs_source_audio out = {};
-    out.data[0] = (const uint8_t *)s->mix_l.data();
-    out.data[1] = (const uint8_t *)s->mix_r.data();
-    out.frames = frames;
-    out.speakers = SPEAKERS_STEREO;
-    out.format = AUDIO_FORMAT_FLOAT_PLANAR;
-    out.samples_per_sec = AUDIO_RATE;
-    out.timestamp = os_gettime_ns();
-    obs_source_output_audio(s->source, &out);
+static void audio_thread_main(PrSource *s) {
+    const int FR = AUDIO_RATE / 50;  // 20ms
+    std::vector<float> L(FR), R(FR);
+    uint64_t seen_gen = 0;
+    int64_t next_ns = 0;
+    double apos = 0.0;
+
+    // 出音健康度统计（每 5 秒写一行日志，用来证明"音频没断"）
+    int64_t stat_t0 = os_gettime_ns();
+    int stat_blocks = 0, stat_empty = 0;
+    int64_t last_emit = 0, max_gap = 0;
+
+    while (!s->aquit.load(std::memory_order_relaxed)) {
+        if (!s->active.load() || !s->playing.load()) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            next_ns = 0;
+            seen_gen = s->agen.load();
+            apos = s->apos.load();
+            continue;
+        }
+        uint64_t g = s->agen.load();
+        if (g != seen_gen) {  // seek：丢掉旧层，从新位置重来
+            seen_gen = g;
+            apos = s->apos.load();
+            next_ns = 0;
+            std::lock_guard<std::mutex> lk(s->amu);
+            kill_audio_layers_locked(s);
+        }
+        int64_t now = (int64_t)os_gettime_ns();
+        if (!next_ns)
+            next_ns = now;
+        if (next_ns > now) {
+            int64_t d = (next_ns - now) / 1000;  // us
+            if (d > 5000)
+                d = 5000;
+            if (d < 200)
+                d = 200;
+            std::this_thread::sleep_for(std::chrono::microseconds(d));
+            continue;
+        }
+        if (now - next_ns > 300000000LL)  // 落后 0.3s 以上：重新对齐，不追补
+            next_ns = now;
+
+        bool has_audio;
+        size_t got = 0;
+        {
+            std::lock_guard<std::mutex> lk(s->amu);
+            sync_audio_layers_locked(s, apos);
+            has_audio = !s->aclips.empty();
+            for (int i = 0; i < FR; ++i) {
+                L[i] = 0.0f;
+                R[i] = 0.0f;
+            }
+            for (auto &a : s->alayers) {
+                pump_audio(a.get(), AUDIO_RATE);  // 预读最多 1 秒
+                size_t avail = (a->ring.size() - a->rd) / AUDIO_CH;
+                size_t n = std::min((size_t)FR, avail);
+                for (size_t i = 0; i < n; ++i) {
+                    L[i] += a->ring[a->rd + i * 2 + 0];
+                    R[i] += a->ring[a->rd + i * 2 + 1];
+                }
+                a->rd += n * AUDIO_CH;
+                got += n;
+            }
+        }
+
+        apos += (double)FR / (double)AUDIO_RATE;
+        double dur = s->aduration.load();
+        if (dur > 0 && apos >= dur) {
+            if (s->loop.load()) {
+                apos = 0.0;
+                std::lock_guard<std::mutex> lk(s->amu);
+                kill_audio_layers_locked(s);
+            } else {
+                apos = dur - 0.001;
+                s->playing.store(false);
+            }
+        }
+        s->apos.store(apos);
+
+        if (has_audio) {
+            for (int i = 0; i < FR; ++i) {
+                L[i] = std::max(-1.0f, std::min(1.0f, L[i]));
+                R[i] = std::max(-1.0f, std::min(1.0f, R[i]));
+            }
+            obs_source_audio out = {};
+            out.data[0] = (const uint8_t *)L.data();
+            out.data[1] = (const uint8_t *)R.data();
+            out.frames = FR;
+            out.speakers = SPEAKERS_STEREO;
+            out.format = AUDIO_FORMAT_FLOAT_PLANAR;
+            out.samples_per_sec = AUDIO_RATE;
+            int64_t ts = os_gettime_ns();
+            out.timestamp = ts;
+            obs_source_output_audio(s->source, &out);
+            ++stat_blocks;
+            if (!got)
+                ++stat_empty;
+            if (last_emit) {
+                int64_t gap = ts - last_emit;
+                if (gap > max_gap)
+                    max_gap = gap;
+            }
+            last_emit = ts;
+            if (ts - stat_t0 >= 5000000000LL) {
+                blog(LOG_INFO, "[prproj] 音频泵 %.1fs：%d 块 / 欠载 %d / 最大块间隔 %.1fms",
+                     (double)(ts - stat_t0) / 1e9, stat_blocks, stat_empty,
+                     (double)max_gap / 1e6);
+                stat_t0 = ts;
+                stat_blocks = stat_empty = 0;
+                max_gap = 0;
+            }
+        }
+        next_ns += (int64_t)((int64_t)FR * 1000000000LL / (int64_t)AUDIO_RATE);
+    }
 }
 
 // ───────────────────────── OBS 回调 ─────────────────────────
@@ -678,11 +782,15 @@ static void *pr_create(obs_data_t *settings, obs_source_t *source) {
     s->source = source;
     s->last_tick_ns = os_gettime_ns();
     pr_update(s, settings);
+    s->ath = std::thread(audio_thread_main, s);
     return s;
 }
 
 static void pr_destroy(void *data) {
     auto *s = (PrSource *)data;
+    s->aquit.store(true);
+    if (s->ath.joinable())
+        s->ath.join();
     {
         std::lock_guard<std::mutex> lk(s->mu);
         destroy_video_layers(s);
@@ -706,30 +814,19 @@ static void pr_tick(void *data, float seconds) {
     if (!s->loaded)
         return;
 
-    uint64_t now = os_gettime_ns();
-    double dt = s->last_tick_ns ? (double)(now - s->last_tick_ns) / 1e9 : 0.0;
-    s->last_tick_ns = now;
-    if (dt < 0 || dt > 1.0)
-        dt = seconds > 0 ? seconds : 0.0;
+    s->last_tick_ns = os_gettime_ns();
 
-    if (s->playing) {
-        s->pos += dt;
-        if (s->pos >= s->tl.duration) {
-            if (s->loop) {
-                seek_to(s, 0);
-            } else {
-                s->pos = s->tl.duration > 0 ? s->tl.duration - 0.001 : 0;
-                s->playing = false;
-            }
-        }
+    // 时间轴由音频泵驱动（按 48k 样本匀速走），画面卡多久都不影响它
+    if (s->playing.load()) {
+        double p = s->apos.load();
+        double dur = s->aduration.load();
+        if (p >= 0 && (dur <= 0 || p <= dur + 0.5))
+            s->pos = p;
     }
 
-    sync_layers(s);
-
-    // 音频先走：它是主时钟。视频再慢（4K 硬解不动的场景）也只影响画面，不影响声音
-    if (s->playing)
-        pump_audio_mix(s, dt);
+    sync_layers(s);   // 只管视频层
     pump_video(s);
+    UNUSED_PARAMETER(seconds);
 }
 
 static void pr_render(void *data, gs_effect_t *effect) {
@@ -793,9 +890,12 @@ static void pr_activate(void *data) {
     auto *s = (PrSource *)data;
     std::lock_guard<std::mutex> lk(s->mu);
     s->last_tick_ns = os_gettime_ns();
+    s->active.store(true);
+    s->agen.fetch_add(1);   // 让音频泵重新对齐
 }
 static void pr_deactivate(void *data) {
     auto *s = (PrSource *)data;
+    s->active.store(false);
     std::lock_guard<std::mutex> lk(s->mu);
     destroy_video_layers(s);
     destroy_audio_layers(s);
