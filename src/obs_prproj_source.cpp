@@ -36,6 +36,28 @@
 #define SRC_ID "prproj_timeline"
 #define SRC_NAME "Premiere 时间轴（APOE）"
 
+// 最近一次成功载入的工程，供「工具 → APOE 剪辑编辑器…」打开时回填
+static std::mutex g_last_mu;
+static std::string g_last_project, g_last_media_root, g_last_proxy_dir;
+
+void apoe_note_project(const std::string &proj, const std::string &media_root, const std::string &proxy_dir)
+{
+    std::lock_guard<std::mutex> lk(g_last_mu);
+    g_last_project = proj;
+    g_last_media_root = media_root;
+    g_last_proxy_dir = proxy_dir;
+}
+
+bool apoe_last_project(std::string &proj, std::string &media_root, std::string &proxy_dir)
+{
+    std::lock_guard<std::mutex> lk(g_last_mu);
+    proj = g_last_project;
+    media_root = g_last_media_root;
+    proxy_dir = g_last_proxy_dir;
+    return !g_last_project.empty();
+}
+
+
 namespace {
 
 constexpr int AUDIO_RATE = 48000;
@@ -320,6 +342,7 @@ static void do_load(PrSource *s) {
         blog(LOG_INFO, "[prproj] %s", w.c_str());
     }
 
+    apoe_note_project(s->project_path, s->media_root, s->use_proxy ? s->proxy_dir : std::string());
     s->loaded = true;
     s->pos = 0;
     s->playing = true;

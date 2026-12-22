@@ -37,12 +37,26 @@ fi
 
 SRCS="src/plugin-main.cpp src/obs_prproj_source.cpp src/prproj.cpp src/decoder.cpp src/compose.cpp src/audio_mix.cpp"
 
+# 剪辑编辑器（Qt）依赖 obs-frontend-api：Termux 上两样都有，就编译进去；
+# 缺任何一样就跳过，插件本体仍可用
+EDITOR_CFLAGS=""
+EDITOR_LIBS=""
+FE_API="$HOME/obs-studio/frontend/api"
+if [[ -f "$FE_API/obs-frontend-api.h" ]] && pkg-config --exists Qt6Widgets 2>/dev/null; then
+    EDITOR_CFLAGS="-DAPOE_WITH_EDITOR -I$FE_API $(pkg-config --cflags Qt6Widgets)"
+    EDITOR_LIBS="-lobs-frontend-api $(pkg-config --libs Qt6Widgets)"
+    SRCS="$SRCS src/editor/editor.cpp"
+    echo "==> 剪辑编辑器：启用（Qt6 + obs-frontend-api）"
+else
+    echo "==> 剪辑编辑器：跳过（缺 Qt6Widgets 或 obs-frontend-api 头）"
+fi
+
 echo "==> 编译插件 (aarch64)"
 # shellcheck disable=SC2086
-g++ -std=c++17 -O2 -pthread -shared -fPIC -Isrc $EXTRA_INC \
+g++ -std=c++17 -O2 -pthread -shared -fPIC -Isrc $EXTRA_INC $EDITOR_CFLAGS \
     -I"$OBS_INC" -I"$PREFIX/include" \
     $SRCS -o obs-prproj-source.so \
-    -L"$PREFIX/lib" -lobs -lz
+    -L"$PREFIX/lib" -lobs -lz $EDITOR_LIBS
 
 echo "==> 编译命令行校验工具"
 g++ -std=c++17 -O2 -pthread -Isrc -o prproj_render \

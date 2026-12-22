@@ -1,0 +1,903 @@
+// editor.cpp —— APOE 剪辑编辑器（仿 Premiere 的四面板窗口）
+//
+// 布局（PR 默认工作区思路）：
+//   中央 节目面板 ｜ 左 dock 效果面板 ｜ 右 dock 效果控件 ｜ 下 dock 时间轴
+// 菜单：工程(=PR 文件) 编辑 图层 剪辑 序列项目 工具 窗口
+//
+// 取帧走 compose_frame，4K 工程单帧要几秒，所以放后台线程：
+// UI 只投"最新请求"，渲染完再回主线程画，绝不阻塞事件循环。
+#include "editor.hpp"
+
+#include "../compose.hpp"
+
+#include <QAction>
+#include <QActionGroup>
+#include <QApplication>
+#include <QGuiApplication>
+#include <QDockWidget>
+#include <QElapsedTimer>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFontDatabase>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QImage>
+#include <QLabel>
+#include <QListWidget>
+#include <QMainWindow>
+#include <QMenu>
+#include <QMenuBar>
+#include <QMessageBox>
+#include <QMouseEvent>
+#include <QPainter>
+#include <QPainterPath>
+#include <QPushButton>
+#include <QScreen>
+#include <QScrollArea>
+#include <QSlider>
+#include <QSplitter>
+#include <QStatusBar>
+#include <QTimer>
+#include <QToolButton>
+#include <QTreeWidget>
+#include <QVBoxLayout>
+#include <QWidget>
+#include <QWheelEvent>
+
+#include <atomic>
+#include <condition_variable>
+#include <cstdio>
+#include <mutex>
+#include <thread>
+
+namespace apoe {
+namespace {
+
+const char *kBg = "#232323";
+const char *kPanel = "#1e1e1e";
+const char *kHeader = "#2d2d2d";
+const char *kText = "#d8d8d8";
+const char *kAccent = "#4a90d9";
+
+QString timecode(double sec, double fps) {
+    if (sec < 0)
+        sec = 0;
+    int total = (int)(sec * fps + 0.5);
+    int f = total % (int)(fps > 0 ? fps : 30);
+    int s = (total / (int)(fps > 0 ? fps : 30)) % 60;
+    int m = (int)(sec / 60.0) % 60;
+    int h = (int)(sec / 3600.0);
+    return QString("%1:%2:%3:%4")
+        .arg(h, 2, 10, QChar('0'))
+        .arg(m, 2, 10, QChar('0'))
+        .arg(s, 2, 10, QChar('0'))
+        .arg(f, 2, 10, QChar('0'));
+}
+
+// ───────────────────────── 节目面板 ─────────────────────────
+class ProgramMonitor : public QWidget {
+public:
+    QImage frame;
+    QString status = QStringLiteral("等待载入工程");
+    double t = 0;
+
+    void setFrame(const QImage &img, double at) {
+        frame = img;
+        t = at;
+        update();
+    }
+    void setStatus(const QString &s) {
+        status = s;
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.fillRect(rect(), QColor("#111111"));
+        if (!frame.isNull()) {
+            QSizeF scaled = frame.size().scaled(size(), Qt::KeepAspectRatio);
+            QRectF r(QPointF((width() - scaled.width()) / 2.0, (height() - scaled.height()) / 2.0),
+                     scaled);
+            p.setRenderHint(QPainter::SmoothPixmapTransform, true);
+            p.drawImage(r, frame);
+            p.setPen(QColor("#3a3a3a"));
+            p.drawRect(r);
+        }
+        // 左下角状态角标
+        p.setPen(QColor(kText));
+        QFont f = font();
+        f.setPointSizeF(f.pointSizeF() + 1);
+        p.setFont(f);
+        p.fillRect(QRect(8, height() - 26, qMin(width() - 16, 420), 20), QColor(0, 0, 0, 130));
+        p.drawText(QRect(14, height() - 26, width() - 20, 20), Qt::AlignLeft | Qt::AlignVCenter, status);
+    }
+};
+
+// ───────────────────────── 时间轴 ─────────────────────────
+class TimelineView : public QWidget {
+public:
+    pr::Timeline *tl = nullptr;
+    double pos = 0;
+    double pps = 40.0;  // 像素/秒
+    int sel = -1;
+    int trackH = 30;
+    int headW = 104;
+    int rulerH = 24;
+
+    std::function<void(double)> onSeek;
+    std::function<void(int)> onSelect;
+
+    int vTracks() const {
+        int n = 1;
+        if (!tl)
+            return n;
+        for (const auto &c : tl->clips)
+            n = qMax(n, c.track + 1);
+        return qMax(n, 1);
+    }
+    int aTracks() const {
+        if (!tl)
+            return 0;
+        int n = 0;
+        for (const auto &a : tl->audio_clips)
+            n = qMax(n, a.track + 1);
+        return n;
+    }
+    int rows() const { return vTracks() + aTracks(); }
+
+    QSize sizeHint() const override {
+        double dur = tl ? qMax(1.0, tl->duration) : 10.0;
+        return QSize(headW + (int)(dur * pps) + 40, rulerH + rows() * trackH + 4);
+    }
+
+    // 行号：视频轨从上往下 V(max)…V1，然后音频轨
+    int rowOfVideo(int track) const { return vTracks() - 1 - track; }
+
+    void refreshSize() {
+        setMinimumSize(sizeHint());
+        resize(sizeHint());
+        update();
+    }
+
+protected:
+    void paintEvent(QPaintEvent *) override {
+        QPainter p(this);
+        p.fillRect(rect(), QColor(kPanel));
+        if (!tl)
+            return;
+        const int V = vTracks(), A = aTracks();
+        const int rowsN = V + A;
+        const int x0 = headW;
+
+        // 轨道行底纹
+        for (int r = 0; r < rowsN; ++r) {
+            int y = rulerH + r * trackH;
+            p.fillRect(QRect(x0, y, width() - x0, trackH), QColor(r % 2 ? "#1b1b1b" : "#202020"));
+            p.setPen(QColor("#2b2b2b"));
+            p.drawLine(x0, y + trackH - 1, width(), y + trackH - 1);
+        }
+
+        // 轨道头
+        p.fillRect(QRect(0, 0, headW, height()), QColor(kHeader));
+        p.setPen(QColor("#3a3a3a"));
+        p.drawLine(headW - 1, 0, headW - 1, height());
+        p.setPen(QColor(kText));
+        for (int r = 0; r < rowsN; ++r) {
+            int y = rulerH + r * trackH;
+            QString label;
+            if (r < V)
+                label = QString("V%1").arg(V - r);
+            else
+                label = QString("A%1").arg(r - V + 1);
+            p.drawText(QRect(8, y, headW - 16, trackH), Qt::AlignLeft | Qt::AlignVCenter, label);
+        }
+
+        // 时间刻度
+        p.fillRect(QRect(x0, 0, width() - x0, rulerH), QColor(kHeader));
+        double dur = qMax(1.0, tl->duration);
+        double step = 1.0;
+        while (step * pps < 46)
+            step *= (step < 5 ? 2 : 2.5);
+        p.setPen(QColor("#7a7a7a"));
+        for (double t = 0; t <= dur + 0.001; t += step) {
+            int x = x0 + (int)(t * pps);
+            p.drawLine(x, rulerH - 7, x, rulerH);
+            p.setPen(QColor("#9a9a9a"));
+            p.drawText(QRect(x + 3, 2, 70, rulerH - 2), Qt::AlignLeft | Qt::AlignVCenter,
+                       timecode(t, tl->fps).left(8));
+            p.setPen(QColor("#7a7a7a"));
+        }
+
+        // 视频片段
+        for (int i = 0; i < (int)tl->clips.size(); ++i) {
+            const auto &c = tl->clips[i];
+            int r = rowOfVideo(c.track);
+            if (r < 0)
+                continue;
+            QRect rc(x0 + (int)(c.start * pps), rulerH + r * trackH + 3,
+                     qMax(6, (int)((c.end - c.start) * pps)), trackH - 6);
+            QColor fill = c.is_text ? QColor("#7a5c2e") : QColor("#3c4a6b");
+            if (i == sel) {
+                fill = c.is_text ? QColor("#9a7438") : QColor("#4d6191");
+            }
+            QPainterPath path;
+            path.addRoundedRect(rc, 3, 3);
+            p.fillPath(path, fill);
+            p.setPen(i == sel ? QColor("#e8e8e8") : QColor("#2b3242"));
+            p.drawPath(path);
+            p.setPen(QColor("#cdd6e8"));
+            p.drawText(rc.adjusted(5, 0, -3, 0), Qt::AlignLeft | Qt::AlignVCenter,
+                       QString::fromStdString(c.name()));
+        }
+
+        // 音频片段
+        for (const auto &a : tl->audio_clips) {
+            int r = V + a.track;
+            if (r >= rowsN)
+                continue;
+            QRect rc(x0 + (int)(a.start * pps), rulerH + r * trackH + 3,
+                     qMax(6, (int)((a.end - a.start) * pps)), trackH - 6);
+            QPainterPath path;
+            path.addRoundedRect(rc, 3, 3);
+            p.fillPath(path, QColor("#2f5040"));
+            p.setPen(QColor("#24402f"));
+            p.drawPath(path);
+            p.setPen(QColor("#bfe0cd"));
+            p.drawText(rc.adjusted(5, 0, -3, 0), Qt::AlignLeft | Qt::AlignVCenter,
+                       QString::fromStdString(a.name()));
+        }
+
+        // 播放头
+        int px = x0 + (int)(pos * pps);
+        p.setPen(QPen(QColor("#e05a5a"), 1));
+        p.drawLine(px, 0, px, height());
+        QPolygon tri;
+        tri << QPoint(px - 5, 0) << QPoint(px + 5, 0) << QPoint(px, 9);
+        p.setBrush(QColor("#e05a5a"));
+        p.setPen(Qt::NoPen);
+        p.drawPolygon(tri);
+    }
+
+    void mousePressEvent(QMouseEvent *e) override {
+        if (!tl)
+            return;
+        QPointF pt = e->position();
+        double t = (pt.x() - headW) / pps;
+        t = qBound(0.0, t, qMax(0.0, tl->duration));
+        // 命中片段 → 选中
+        int r = (int)((pt.y() - rulerH) / trackH);
+        int V = vTracks();
+        sel = -1;
+        if (pt.y() >= rulerH && r < V) {
+            int track = V - 1 - r;
+            for (int i = 0; i < (int)tl->clips.size(); ++i) {
+                const auto &c = tl->clips[i];
+                if (c.track == track && t >= c.start && t < c.end) {
+                    sel = i;
+                    break;
+                }
+            }
+        }
+        if (onSelect)
+            onSelect(sel);
+        pos = t;
+        if (onSeek)
+            onSeek(t);
+        update();
+    }
+
+    void mouseMoveEvent(QMouseEvent *e) override {
+        if (!(e->buttons() & Qt::LeftButton) || !tl)
+            return;
+        double t = qBound(0.0, (e->position().x() - headW) / pps, qMax(0.0, tl->duration));
+        pos = t;
+        if (onSeek)
+            onSeek(t);
+        update();
+    }
+
+    void wheelEvent(QWheelEvent *e) override {
+        if (e->modifiers() & Qt::ControlModifier) {
+            double f = e->angleDelta().y() > 0 ? 1.15 : 1 / 1.15;
+            pps = qBound(1.0, pps * f, 4000.0);
+            refreshSize();
+            e->accept();
+        } else {
+            e->ignore();
+        }
+    }
+};
+
+// ───────────────────────── 主窗口 ─────────────────────────
+class PrEditor : public QMainWindow {
+public:
+    PrEditor() {
+        setWindowTitle(QStringLiteral("APOE 剪辑编辑器"));
+        if (QScreen *scr = QGuiApplication::primaryScreen()) {
+            QSize a = scr->availableGeometry().size();
+            resize(qMin(1600, (int)(a.width() * 0.92)), qMin(1000, (int)(a.height() * 0.92)));
+        } else {
+            resize(1500, 900);
+        }
+        setStyleSheet(QString("QMainWindow{background:%1}"
+                              "QWidget{color:%2;font-size:12px}"
+                              "QMenuBar{background:%3}QMenuBar::item:selected{background:%4}"
+                              "QMenu{background:%3;border:1px solid #3a3a3a}"
+                              "QMenu::item:selected{background:%4}"
+                              "QDockWidget::title{background:%3;padding:4px}"
+                              "QTreeWidget,QListWidget{background:%5;border:1px solid #333}"
+                              "QHeaderView::section{background:%3;border:0;padding:3px}"
+                              "QStatusBar{background:%3}")
+                          .arg(kBg, kText, kHeader, kAccent, kPanel));
+        buildUi();
+        buildMenus();
+        startWorker();
+    }
+
+    ~PrEditor() override { stopWorker(); }
+
+    void loadProject(const QString &path, const QString &mediaRoot, const QString &proxyDir) {
+        path_ = path;
+        media_root_ = mediaRoot;
+        proxy_dir_ = proxyDir;
+        reload();
+    }
+
+private:
+    // ── UI ──
+    ProgramMonitor *mon_ = nullptr;
+    TimelineView *tlv_ = nullptr;
+    QTreeWidget *fxTree_ = nullptr;
+    QListWidget *fxList_ = nullptr;
+    QLabel *tcLabel_ = nullptr;
+    QLabel *statusLabel_ = nullptr;
+    QSlider *scrub_ = nullptr;
+    QPushButton *playBtn_ = nullptr;
+    QAction *playAct_ = nullptr;
+    QActionGroup *qualityGroup_ = nullptr;
+
+    // ── 工程 ──
+    pr::Timeline tl_;
+    QString path_, media_root_, proxy_dir_;
+    bool hasProj_ = false;
+    double pos_ = 0.0;
+    int sel_ = -1;
+    bool playing_ = false;
+    int previewW_ = 1280, previewH_ = 720;
+
+    // ── 渲染线程 ──
+    std::thread worker_;
+    std::mutex wm_;
+    std::condition_variable wcv_;
+    bool wQuit_ = false, wHas_ = false;
+    double wT_ = 0;
+    QTimer *clock_ = nullptr;
+    QElapsedTimer tickT_;
+
+    void buildUi() {
+        // 中央：节目面板 + 上方时间码条 + 下方拖动条
+        auto *central = new QWidget;
+        auto *v = new QVBoxLayout(central);
+        v->setContentsMargins(0, 0, 0, 0);
+        v->setSpacing(0);
+
+        auto *bar = new QWidget;
+        bar->setStyleSheet(QString("background:%1").arg(kHeader));
+        auto *h = new QHBoxLayout(bar);
+        h->setContentsMargins(8, 4, 8, 4);
+        tcLabel_ = new QLabel(timecode(0, 30));
+        QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+        mono.setPointSizeF(mono.pointSizeF() + 3);
+        tcLabel_->setFont(mono);
+        tcLabel_->setStyleSheet("color:#9fd0ff");
+        playBtn_ = new QPushButton(QStringLiteral("▶ 播放"));
+        playBtn_->setFixedWidth(88);
+        connect(playBtn_, &QPushButton::clicked, this, [this] { togglePlay(); });
+        statusLabel_ = new QLabel(QStringLiteral("未载入工程"));
+        statusLabel_->setStyleSheet("color:#8a8a8a");
+        h->addWidget(tcLabel_);
+        h->addSpacing(12);
+        h->addWidget(playBtn_);
+        h->addStretch(1);
+        h->addWidget(statusLabel_);
+        v->addWidget(bar);
+
+        mon_ = new ProgramMonitor;
+        mon_->setMinimumSize(480, 270);
+        v->addWidget(mon_, 1);
+
+        scrub_ = new QSlider(Qt::Horizontal);
+        scrub_->setRange(0, 1000);
+        connect(scrub_, &QSlider::sliderMoved, this, [this](int v) {
+            if (!hasProj_)
+                return;
+            seek(tl_.duration * v / 1000.0);
+        });
+        v->addWidget(scrub_);
+        setCentralWidget(central);
+
+        // 左：效果面板
+        auto *fxDock = new QDockWidget(QStringLiteral("效果面板"), this);
+        fxList_ = new QListWidget;
+        struct FxItem {
+            const char *name;
+            bool supported;
+        };
+        const FxItem items[] = {
+            {"运动（位置/缩放/旋转/锚点）", true},
+            {"不透明度", true},
+            {"时间重映射（变速/定帧）", true},
+            {"裁剪", false},
+            {"变换", false},
+            {"基本 3D", false},
+            {"亮度与对比度", false},
+            {"Lumetri 颜色", false},
+            {"音频增益", false},
+            {"文字（PR 字幕）", false},
+        };
+        for (const auto &it : items) {
+            auto *li = new QListWidgetItem(QString::fromUtf8(it.name));
+            if (!it.supported) {
+                li->setForeground(QColor("#6b6b6b"));
+                li->setToolTip(QStringLiteral("该效果当前版本尚未实现"));
+            } else {
+                li->setForeground(QColor(kText));
+            }
+            fxList_->addItem(li);
+        }
+        fxDock->setWidget(fxList_);
+        addDockWidget(Qt::LeftDockWidgetArea, fxDock);
+
+        // 右：效果控件
+        auto *ecDock = new QDockWidget(QStringLiteral("效果控件"), this);
+        fxTree_ = new QTreeWidget;
+        fxTree_->setColumnCount(3);
+        fxTree_->setHeaderLabels({QStringLiteral("参数"), QStringLiteral("当前值"), QStringLiteral("关键帧")});
+        fxTree_->setRootIsDecorated(true);
+        fxTree_->setAlternatingRowColors(false);
+        fxTree_->header()->setStretchLastSection(false);
+        fxTree_->header()->setSectionResizeMode(QHeaderView::Interactive);
+        fxTree_->setColumnWidth(0, 158);
+        fxTree_->setColumnWidth(1, 112);
+        fxTree_->setColumnWidth(2, 58);
+        fxTree_->header()->setStretchLastSection(false);
+        ecDock->setWidget(fxTree_);
+        ecDock->setMinimumWidth(340);
+        addDockWidget(Qt::RightDockWidgetArea, ecDock);
+
+        // 下：时间轴
+        auto *tlDock = new QDockWidget(QStringLiteral("时间轴"), this);
+        auto *scroll = new QScrollArea;
+        scroll->setWidgetResizable(false);
+        tlv_ = new TimelineView;
+        tlv_->onSeek = [this](double t) { seek(t, true); };
+        tlv_->onSelect = [this](int idx) {
+            sel_ = idx;
+            fillEffectControls();
+        };
+        scroll->setWidget(tlv_);
+        scroll->setStyleSheet("QScrollArea{background:#1e1e1e;border:0}");
+        tlDock->setWidget(scroll);
+        addDockWidget(Qt::BottomDockWidgetArea, tlDock);
+        tlDock->setMinimumHeight(280);
+    }
+
+    void buildMenus() {
+        QMenu *proj = menuBar()->addMenu(QStringLiteral("工程"));
+        proj->addAction(QStringLiteral("打开工程…"), this, [this] { openDialog(); });
+        proj->addAction(QStringLiteral("重新载入"), this, [this] { reload(); });
+        proj->addSeparator();
+        proj->addAction(QStringLiteral("退出"), this, [this] { close(); });
+
+        QMenu *edit = menuBar()->addMenu(QStringLiteral("编辑"));
+        for (const char *n : {"撤销", "重做", "剪切", "复制", "粘贴", "全选"}) {
+            QAction *a = edit->addAction(QString::fromUtf8(n));
+            a->setEnabled(false);
+        }
+
+        QMenu *layer = menuBar()->addMenu(QStringLiteral("图层"));
+        layer->addAction(QStringLiteral("新建图层"), this, [this] {
+            QMessageBox::information(this, QStringLiteral("图层"),
+                                     QStringLiteral("图层增删要在 Premiere 里改工程文件；\n"
+                                                    "APOE 是只读播放器 + 效果查看，不落盘改造工程。"));
+        });
+        layer->addAction(QStringLiteral("删除图层"))->setEnabled(false);
+
+        QMenu *clip = menuBar()->addMenu(QStringLiteral("剪辑"));
+        clip->addAction(QStringLiteral("定位到所选片段"), this, [this] {
+            if (sel_ >= 0 && sel_ < (int)tl_.clips.size())
+                seek(tl_.clips[sel_].start);
+        });
+        clip->addAction(QStringLiteral("选中上一个片段"), this, [this] { stepClip(-1); });
+        clip->addAction(QStringLiteral("选中下一个片段"), this, [this] { stepClip(1); });
+
+        QMenu *seq = menuBar()->addMenu(QStringLiteral("序列项目"));
+        auto *q = seq->addMenu(QStringLiteral("预览质量（节目面板）"));
+        qualityGroup_ = new QActionGroup(this);
+        auto addQ = [&](const char *name, int w, int h) {
+            QAction *a = q->addAction(QString::fromUtf8(name));
+            a->setCheckable(true);
+            qualityGroup_->addAction(a);
+            if (w == previewW_)
+                a->setChecked(true);
+            connect(a, &QAction::triggered, this, [this, w, h] {
+                previewW_ = w;
+                previewH_ = h;
+                requestFrame(true);
+            });
+        };
+        addQ("1/4（快）", 640, 360);
+        addQ("1/2", 1280, 720);
+        addQ("全分辨率", 0, 0);
+        seq->addSeparator();
+        QAction *px = seq->addAction(QStringLiteral("代理目录：未设置"));
+        px->setEnabled(false);
+        seq->addAction(QStringLiteral("序列信息…"), this, [this] { showInfo(); });
+
+        QMenu *tools = menuBar()->addMenu(QStringLiteral("工具"));
+        tools->addAction(QStringLiteral("渲染当前帧到 PNG…"), this, [this] { dumpFrame(); });
+        tools->addAction(QStringLiteral("刷新画面"), this, [this] { requestFrame(true); });
+
+        QMenu *win = menuBar()->addMenu(QStringLiteral("窗口"));
+        const auto docks = findChildren<QDockWidget *>();
+        for (QDockWidget *d : docks)
+            win->addAction(d->toggleViewAction());
+
+        statusBar()->showMessage(QStringLiteral("就绪"));
+    }
+
+    // ── 载入 ──
+    void openDialog() {
+        QString f = QFileDialog::getOpenFileName(this, QStringLiteral("打开 Premiere 工程"), QString(),
+                                                QStringLiteral("Premiere 工程 (*.prproj);;所有文件 (*)"));
+        if (f.isEmpty())
+            return;
+        if (media_root_.isEmpty())
+            media_root_ = QFileInfo(f).absolutePath();
+        if (proxy_dir_.isEmpty())
+            proxy_dir_ = QFileInfo(f).absolutePath() + "/proxy";
+        loadProject(f, media_root_, proxy_dir_);
+    }
+
+    void reload() {
+        if (path_.isEmpty()) {
+            mon_->setStatus(QStringLiteral("没有工程：工程 → 打开工程…"));
+            return;
+        }
+        pr::Timeline tl;
+        pr::Options po;
+        po.media_root = media_root_.toStdString();
+        po.proxy_dir = proxy_dir_.toStdString();
+        std::string err;
+        bool ok = pr::parse_project(path_.toStdString(), po, tl, err);
+        if (!ok) {
+            hasProj_ = false;
+            mon_->setStatus(QStringLiteral("载入失败：%1").arg(QString::fromStdString(err)));
+            statusLabel_->setText(QStringLiteral("载入失败"));
+            return;
+        }
+        {
+            std::lock_guard<std::mutex> lk(wm_);
+            tl_ = tl;
+        }
+        hasProj_ = true;
+        sel_ = -1;
+        pos_ = 0;
+        setWindowTitle(QString("APOE 剪辑编辑器 — %1").arg(QFileInfo(path_).fileName()));
+        tlv_->tl = &tl_;
+        tlv_->pps = qBound(4.0, (width() - 160.0) / qMax(1.0, tl_.duration), 400.0);
+        tlv_->refreshSize();
+        tlv_->pos = 0;
+        tlv_->sel = -1;
+        tlv_->update();
+        scrub_->setValue(0);
+        tcLabel_->setText(timecode(0, tl_.fps));
+        QString proxyTxt = proxy_dir_.isEmpty() ? QStringLiteral("代理目录：未设置")
+                                                : QStringLiteral("代理目录：%1").arg(proxy_dir_);
+        statusLabel_->setText(QString("%1 段视频 / %2 段音频 · %3×%4@%5 · %6")
+                                  .arg(tl_.clips.size())
+                                  .arg(tl_.audio_clips.size())
+                                  .arg(tl_.width)
+                                  .arg(tl_.height)
+                                  .arg(tl_.fps, 0, 'f', 2)
+                                  .arg(proxyTxt));
+        statusBar()->showMessage(QString("已载入 %1").arg(path_));
+        fillEffectControls();
+        requestFrame(true);
+    }
+
+    void showInfo() {
+        if (!hasProj_) {
+            QMessageBox::information(this, QStringLiteral("序列信息"), QStringLiteral("尚未载入工程"));
+            return;
+        }
+        QStringList lines;
+        lines << QString("工程：%1").arg(path_);
+        lines << QString("画布：%1×%2 @ %3 fps").arg(tl_.width).arg(tl_.height).arg(tl_.fps, 0, 'f', 3);
+        lines << QString("时长：%1 秒").arg(tl_.duration, 0, 'f', 3);
+        lines << QString("视频片段：%1，音频片段：%2").arg(tl_.clips.size()).arg(tl_.audio_clips.size());
+        int kf = 0;
+        for (const auto &c : tl_.clips)
+            kf += c.keyframe_count();
+        lines << QString("关键帧总数：%1").arg(kf);
+        lines << QString("文字层（未渲染）：%1").arg(tl_.text_count());
+        for (const auto &w : tl_.warnings)
+            lines << QString("⚠ %1").arg(QString::fromStdString(w));
+        QMessageBox::information(this, QStringLiteral("序列信息"), lines.join("\n"));
+    }
+
+    // ── 播放 ──
+    void togglePlay() { setPlaying(!playing_); }
+
+    void setPlaying(bool on) {
+        playing_ = on;
+        playBtn_->setText(on ? QStringLiteral("❚❚ 暂停") : QStringLiteral("▶ 播放"));
+        if (on && !clock_) {
+            clock_ = new QTimer(this);
+            connect(clock_, &QTimer::timeout, this, [this] { onClock(); });
+            tickT_.start();
+            clock_->start(33);
+        }
+        if (!on && clock_) {
+            clock_->stop();
+            clock_->deleteLater();
+            clock_ = nullptr;
+        }
+    }
+
+    void onClock() {
+        if (!playing_ || !hasProj_)
+            return;
+        double dt = tickT_.restart() / 1000.0;
+        pos_ += qBound(0.0, dt, 0.2);
+        if (pos_ > tl_.duration)
+            pos_ = 0;
+        tlv_->pos = pos_;
+        tlv_->update();
+        tcLabel_->setText(timecode(pos_, tl_.fps));
+        scrub_->blockSignals(true);
+        scrub_->setValue((int)(pos_ / qMax(0.001, tl_.duration) * 1000));
+        scrub_->blockSignals(false);
+        // 渲染跟不上就不追：每 ~0.4s 才投一次
+        static double lastReq = 0;
+        if (pos_ - lastReq > 0.4 || pos_ < lastReq) {
+            lastReq = pos_;
+            requestFrame(false);
+        }
+    }
+
+    void seek(double t, bool doRender = true) {
+        if (!hasProj_)
+            return;
+        pos_ = qBound(0.0, t, tl_.duration);
+        tlv_->pos = pos_;
+        tlv_->update();
+        tcLabel_->setText(timecode(pos_, tl_.fps));
+        scrub_->blockSignals(true);
+        scrub_->setValue((int)(pos_ / qMax(0.001, tl_.duration) * 1000));
+        scrub_->blockSignals(false);
+        fillEffectControls();
+        if (doRender)
+            requestFrame(true);
+    }
+
+    void stepClip(int dir) {
+        if (!hasProj_ || tl_.clips.empty())
+            return;
+        int best = -1;
+        for (int i = 0; i < (int)tl_.clips.size(); ++i) {
+            double st = tl_.clips[i].start;
+            if (dir > 0 && st > pos_ + 0.01 && (best < 0 || st < tl_.clips[best].start))
+                best = i;
+            if (dir < 0 && st < pos_ - 0.01 && (best < 0 || st > tl_.clips[best].start))
+                best = i;
+        }
+        if (best >= 0) {
+            sel_ = best;
+            tlv_->sel = best;
+            seek(tl_.clips[best].start);
+        }
+    }
+
+    // ── 效果控件 ──
+    void fillEffectControls() {
+        fxTree_->clear();
+        if (!hasProj_)
+            return;
+        if (sel_ < 0 || sel_ >= (int)tl_.clips.size()) {
+            auto *hint = new QTreeWidgetItem(fxTree_);
+            hint->setText(0, QStringLiteral("在时间轴上点一个片段"));
+            hint->setForeground(0, QColor("#6b6b6b"));
+            return;
+        }
+        const pr::Clip &c = tl_.clips[sel_];
+        pr::ClipState st = pr::state_at(c, pos_);
+
+        auto *root = new QTreeWidgetItem(fxTree_);
+        root->setText(0, QString::fromStdString(c.name()));
+        root->setForeground(0, QColor(kText));
+        root->setExpanded(true);
+
+        auto addFx = [&](const QString &name) {
+            auto *it = new QTreeWidgetItem(root);
+            it->setText(0, name);
+            it->setForeground(0, QColor("#bfbfbf"));
+            return it;
+        };
+        auto addParam = [&](QTreeWidgetItem *parent, const QString &name, const QString &val, int kf) {
+            auto *it = new QTreeWidgetItem(parent);
+            it->setText(0, name);
+            it->setText(1, val);
+            it->setText(2, kf > 0 ? QString("◆ %1").arg(kf) : QString("—"));
+            it->setForeground(2, kf > 0 ? QColor("#e0c060") : QColor("#666666"));
+            return it;
+        };
+
+        auto *motion = addFx(QStringLiteral("运动"));
+        addParam(motion, QStringLiteral("位置"),
+                 QString("%1, %2").arg(st.pos_x, 0, 'f', 4).arg(st.pos_y, 0, 'f', 4),
+                 (int)c.anim_pos.size());
+        addParam(motion, QStringLiteral("缩放"), QString("%1%").arg(st.scale, 0, 'f', 2),
+                 (int)c.anim_scale.size());
+        addParam(motion, QStringLiteral("宽度"), QString("%1%").arg(st.scale_w, 0, 'f', 2),
+                 (int)c.anim_scale_w.size());
+        addParam(motion, QStringLiteral("旋转"), QString("%1°").arg(st.rotation, 0, 'f', 2),
+                 (int)c.anim_rotation.size());
+        addParam(motion, QStringLiteral("锚点"),
+                 QString("%1, %2").arg(st.anchor_x, 0, 'f', 4).arg(st.anchor_y, 0, 'f', 4),
+                 (int)c.anim_anchor.size());
+        motion->setExpanded(true);
+
+        auto *op = addFx(QStringLiteral("不透明度"));
+        addParam(op, QStringLiteral("不透明度"), QString("%1%").arg(st.opacity, 0, 'f', 1),
+                 (int)c.anim_opacity.size());
+        op->setExpanded(true);
+
+        if (!c.time_map.empty()) {
+            auto *tr = addFx(QStringLiteral("时间重映射"));
+            pr::ClipState unused;
+            (void)unused;
+            addParam(tr, QStringLiteral("源时间"),
+                     QString("%1 s").arg(pr::source_time_at(c, pos_), 0, 'f', 4), (int)c.time_map.size());
+        }
+
+        // 片段基础信息挂在根节点第二列
+        root->setText(1, QString("%1 → %2 s").arg(c.start, 0, 'f', 2).arg(c.end, 0, 'f', 2));
+        if (c.speed != 100.0)
+            root->setText(2, QString("变速 %1%").arg(c.speed, 0, 'f', 1));
+    }
+
+    // ── 渲染线程 ──
+    void startWorker() {
+        worker_ = std::thread([this] {
+            for (;;) {
+                double t;
+                pr::Timeline snap;
+                {
+                    std::unique_lock<std::mutex> lk(wm_);
+                    wcv_.wait(lk, [this] { return wQuit_ || wHas_; });
+                    if (wQuit_)
+                        break;
+                    t = wT_;
+                    wHas_ = false;
+                    snap = tl_;
+                }
+                QElapsedTimer et;
+                et.start();
+                QMetaObject::invokeMethod(
+                    this,
+                    [this] { mon_->setStatus(QStringLiteral("渲染中…")); },
+                    Qt::QueuedConnection);
+
+                pr::ComposeOpts opt;
+                opt.canvas_w = previewW_;
+                opt.canvas_h = previewH_;
+                opt.proxy_dir = proxy_dir_.toStdString();
+                std::vector<uint8_t> buf;
+                std::string err;
+                bool ok = pr::compose_frame(snap, t, opt, buf, err);
+                if (ok && !buf.empty()) {
+                    int w = opt.canvas_w > 0 ? opt.canvas_w : snap.width;
+                    int h = opt.canvas_h > 0 ? opt.canvas_h : snap.height;
+                    if (w <= 0 || h <= 0) {
+                        w = snap.width;
+                        h = snap.height;
+                    }
+                    QImage img((const uchar *)buf.data(), w, h, w * 4, QImage::Format_RGBA8888);
+                    QImage copy = img.copy();
+                    qint64 ms = et.elapsed();
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, copy, t, ms] {
+                            mon_->setFrame(copy, t);
+                            mon_->setStatus(QString("t=%1s · %2×%3 · %4 ms")
+                                                .arg(t, 0, 'f', 2)
+                                                .arg(copy.width())
+                                                .arg(copy.height())
+                                                .arg(ms));
+                        },
+                        Qt::QueuedConnection);
+                } else {
+                    QString e = QString::fromStdString(err);
+                    QMetaObject::invokeMethod(
+                        this,
+                        [this, e] {
+                            mon_->setStatus(QStringLiteral("合成失败：%1").arg(e));
+                        },
+                        Qt::QueuedConnection);
+                }
+            }
+        });
+    }
+
+    void stopWorker() {
+        {
+            std::lock_guard<std::mutex> lk(wm_);
+            wQuit_ = true;
+        }
+        wcv_.notify_all();
+        if (worker_.joinable())
+            worker_.join();
+    }
+
+    void requestFrame(bool latest) {
+        if (!hasProj_)
+            return;
+        (void)latest;
+        {
+            std::lock_guard<std::mutex> lk(wm_);
+            wT_ = pos_;
+            wHas_ = true;
+        }
+        wcv_.notify_one();
+    }
+
+    void dumpFrame() {
+        if (!hasProj_)
+            return;
+        QString f = QFileDialog::getSaveFileName(this, QStringLiteral("保存当前帧"), "frame.png",
+                                                QStringLiteral("PNG (*.png)"));
+        if (f.isEmpty())
+            return;
+        pr::ComposeOpts opt;
+        opt.canvas_w = 0;
+        opt.canvas_h = 0;
+        opt.proxy_dir = proxy_dir_.toStdString();
+        std::vector<uint8_t> buf;
+        std::string err;
+        if (!pr::compose_frame(tl_, pos_, opt, buf, err)) {
+            QMessageBox::warning(this, QStringLiteral("渲染失败"), QString::fromStdString(err));
+            return;
+        }
+        QImage img((const uchar *)buf.data(), tl_.width, tl_.height, tl_.width * 4, QImage::Format_RGBA8888);
+        if (img.save(f))
+            statusBar()->showMessage(QStringLiteral("已保存 %1").arg(f), 5000);
+        else
+            QMessageBox::warning(this, QStringLiteral("保存失败"), f);
+    }
+};
+
+PrEditor *gEditor = nullptr;
+
+}  // namespace
+
+void open_editor(const char *project_path, const char *media_root, const char *proxy_dir) {
+    if (!gEditor) {
+        gEditor = new PrEditor;
+        gEditor->setAttribute(Qt::WA_DeleteOnClose, false);
+        gEditor->showMaximized();  // PR 也是最大化用，平板屏幕小更明显
+    } else {
+        gEditor->show();
+    }
+    gEditor->raise();
+    gEditor->activateWindow();
+    if (project_path && *project_path) {
+        gEditor->loadProject(QString::fromUtf8(project_path), QString::fromUtf8(media_root ? media_root : ""),
+                             QString::fromUtf8(proxy_dir ? proxy_dir : ""));
+    } else if (gEditor->windowTitle().isEmpty()) {
+        gEditor->setWindowTitle(QStringLiteral("APOE 剪辑编辑器"));
+    }
+}
+
+}  // namespace apoe
