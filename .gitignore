@@ -4,3 +4,4 @@ pkglinux/
 *.so
 *.o
 __pycache__/
+pkgaarch64/
