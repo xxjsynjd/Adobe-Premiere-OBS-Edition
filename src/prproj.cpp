@@ -68,10 +68,15 @@ ClipState state_at(const Clip &c, double t) {
     c.anim_anchor.pair(rel, s.anchor_x, s.anchor_y, c.anchor_x, c.anchor_y);
 
     s.scale = c.anim_scale.scalar(rel, c.scale);
-    if (!c.anim_scale_w.empty())
+    // 等比缩放时宽度必须跟随缩放，不能去读「缩放宽度」——
+    // Premiere 即使勾了统一缩放，也仍会把缩放宽度写成 100 存盘，
+    // 照那个值去画，竖版素材（720x1280）会被横向拉开/压扁。
+    if (c.uniform)
+        s.scale_w = s.scale;
+    else if (!c.anim_scale_w.empty())
         s.scale_w = c.anim_scale_w.scalar(rel, c.scale_w);
     else
-        s.scale_w = c.uniform ? s.scale : c.scale_w;  // 等比时宽度跟随高度
+        s.scale_w = c.scale_w;
 
     s.rotation = c.anim_rotation.scalar(rel, c.rotation);
     s.opacity = c.anim_opacity.scalar(rel, c.opacity);
@@ -528,9 +533,34 @@ static void clip_effects(const Idx &idx, xl::Node *item, Clip &clip) {
             take("scale", clip.anim_scale, dummy);
             take("scale_width", clip.anim_scale_w, dummy);
             take("rotation", clip.anim_rotation, dummy);
-            auto it = curves.find("uniform");
-            if (it != curves.end() && !it->second.empty())
-                clip.uniform = !(it->second.front().v < 0.5);
+            // 「统一缩放」是布尔参数，StartKeyframe 里存的是 true/false。
+            // 数值解析会把 true 变成 0，导致每一层都被当成非等比缩放，
+            // 于是宽度取「缩放宽度」、高度取「缩放」——竖版素材被压扁。
+            // 这里直接读原始文本判断。
+            clip.uniform = true;
+            {
+                std::vector<xl::Node *> ps;
+                comp->descend("Param", ps);
+                for (xl::Node *pn : ps) {
+                    const std::string *ix = pn->attr("Index");
+                    if (!ix || *ix != "3")
+                        continue;
+                    xl::Node *pv = idx.resolve(pn->attr_any({"ObjectRef", "ObjectURef"}),
+                                               {"VideoComponentParam"});
+                    if (!pv)
+                        continue;
+                    std::string blob = pv->childtext("StartKeyframe");
+                    std::vector<xl::Node *> kfs;
+                    pv->descend("Keyframe", kfs);
+                    for (xl::Node *k : kfs)
+                        blob += " " + k->childtext("Value");
+                    bool has_false = blob.find("false") != std::string::npos;
+                    bool has_true = blob.find("true") != std::string::npos;
+                    if (has_false && !has_true)
+                        clip.uniform = false;
+                    break;
+                }
+            }
         } else if (match == "AE.ADBE Opacity") {
             std::map<std::string, std::vector<Key>> curves;
             parse_component(idx, comp, opacity_names(), clip.start, false, curves);

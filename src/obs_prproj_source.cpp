@@ -391,6 +391,15 @@ static void do_load(PrSource *s) {
         blog(LOG_INFO, "[prproj] %s", w.c_str());
     }
 
+    // 每层素材尺寸诊断：竖版素材如果被当横版，画面会被"压扁"
+    for (const auto &c : s->tl.clips) {
+        if (c.is_text || c.local_path.empty())
+            continue;
+        pr::ClipState st = pr::state_at(c, 0.0);
+        blog(LOG_INFO, "[prproj] 层 V%d %s src=%dx%d scale=%.2f(%.2f) pos=(%.3f,%.3f) uni=%d",
+             c.track + 1, c.name().c_str(), c.source_w, c.source_h, st.scale, st.scale_w,
+             st.pos_x, st.pos_y, (int)c.uniform);
+    }
     apoe_note_project(s->project_path, s->media_root, s->use_proxy ? s->proxy_dir : std::string());
     s->loaded = true;
     s->pos = 0;
@@ -507,6 +516,8 @@ static void upload_layer_texture(VideoLayer *l, pr::Frame &f) {
         l->tex = gs_texture_create(f.w, f.h, GS_RGBA, 1, &ptr, 0);
         l->tex_w = f.w;
         l->tex_h = f.h;
+        if (!l->tex)
+            blog(LOG_WARNING, "[prproj] 纹理创建失败 %dx%d（层 idx=%d）", f.w, f.h, l->clip_idx);
     } else {
         gs_texture_set_image(l->tex, f.rgba.data(), f.w * 4, false);
     }
@@ -932,6 +943,7 @@ static void pr_render(void *data, gs_effect_t *effect) {
         }
     }
 
+    int lay_tex = 0, lay_drawn = 0;
     if (s->loaded) {
         for (auto &l : s->vlayers) {
             // 纹理上传放在这里：render 有 graphics 上下文，纹理才真正生效
@@ -942,6 +954,7 @@ static void pr_render(void *data, gs_effect_t *effect) {
             }
             if (!l->tex)
                 continue;
+            ++lay_tex;
             // 逐帧重算几何：关键帧动画（位置/缩放/透明度）实时生效
             pr::Placement dpl = l->pl;
             bool need_alpha = false;
@@ -955,6 +968,7 @@ static void pr_render(void *data, gs_effect_t *effect) {
             }
             if (st_cache < 0.5)
                 continue;  // 全透明层：不画，省一次全屏混合
+            ++lay_drawn;
             if (need_alpha) {
                 gs_blend_state_push();
                 gs_blend_function(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
@@ -1009,10 +1023,10 @@ static void pr_render(void *data, gs_effect_t *effect) {
         if (now - s->rstat_t0 >= 5000000000LL) {
             double sec = (double)(now - s->rstat_t0) / 1e9;
             blog(LOG_INFO,
-                 "[prproj] 出图 %.1fs：%d 帧（%.2f fps）/ 平均 %.2f ms/帧（对外 %dx%d，内部 %dx%d，%zu 层）",
+                 "[prproj] 出图 %.1fs：%d 帧（%.2f fps）/ 平均 %.2f ms/帧（对外 %dx%d，内部 %dx%d，%zu 层 / 纹理 %d / 实画 %d）",
                  sec, s->rstat_n, s->rstat_n / sec,
                  (double)s->rstat_us / (double)s->rstat_n / 1000.0, s->canvas_w, s->canvas_h, iw, ih,
-                 s->vlayers.size());
+                 s->vlayers.size(), lay_tex, lay_drawn);
             s->rstat_t0 = now;
             s->rstat_n = 0;
             s->rstat_us = 0;
