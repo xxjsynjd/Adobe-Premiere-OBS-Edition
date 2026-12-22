@@ -36,7 +36,7 @@ static std::string build_filter(const LayerOpts &o) {
     if (o.fps_cap > 0.5)
         chain.push_back("fps=" + fmt_d(o.fps_cap));
     if (sw > 1 && sh > 1)
-        chain.push_back("scale=" + std::to_string(sw) + ":" + std::to_string(sh) + ":flags=lanczos");
+        chain.push_back("scale=" + std::to_string(sw) + ":" + std::to_string(sh) + ":flags=bilinear");
     chain.push_back("setsar=1");
     if (std::fabs(o.rotation) > 1e-6) {
         double rad = o.rotation * M_PI / 180.0;
@@ -45,7 +45,7 @@ static std::string build_filter(const LayerOpts &o) {
         chain.push_back(b);
         // 旋转后的包围盒可能差 1px，强制成我们算好的尺寸，保证 rawvideo 帧长可预测
         if (bw > 1 && bh > 1)
-            chain.push_back("scale=" + std::to_string(bw) + ":" + std::to_string(bh) + ":flags=lanczos");
+            chain.push_back("scale=" + std::to_string(bw) + ":" + std::to_string(bh) + ":flags=bilinear");
     }
     chain.push_back("format=rgba");
     if (o.opacity < 99.9) {
@@ -70,6 +70,10 @@ std::string build_layer_argv_shell(const LayerOpts &o, bool realtime) {
         cmd += " -t " + fmt_d(dur + 1.0);
         cmd += " -i '" + o.file + "'";
     } else {
+        // 解码端省算力：预览只要 320 宽的像素，
+        // 1) 限 2 线程，避免 15 个 ffmpeg 抢 8 核互相打断
+        // 2) 跳过环路滤波（deblocking），h264 解码里最贵的环节，缩小后肉眼看不出
+        cmd += " -threads 2 -skip_loop_filter all";
         if (realtime)
             cmd += " -re";
         if (o.in_sec > 0.001)

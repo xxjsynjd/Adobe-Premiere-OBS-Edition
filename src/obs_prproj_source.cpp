@@ -117,8 +117,10 @@ constexpr int MAX_CONCURRENT_DECODE = 2;
 // 每帧最多换几层纹理。软件渲染下真正的瓶颈是上传带宽：
 // 15 层 720p RGBA = 55MB/帧，30fps 就是 1.6GB/s，llvmpipe 根本吃不下。
 // 这里按"最久没更新"排队，只放前 N 层过去，其余层沿用旧纹理 ——
+// 注意：降的是"空间"（每层只解 320 宽），不是"时间"。时间精度保持 24fps，
+// 否则动画层会一跳一跳，那才是观感上"卡"的主因。
 // 就是 MLT/sdl2 consumer 的丢帧思路：宁可某层画面停两帧，也不让整体卡住。
-constexpr int MAX_UPLOAD_PER_FRAME = 5;
+constexpr int MAX_UPLOAD_PER_FRAME = 12;
 std::mutex g_dec_mu;
 std::condition_variable g_dec_cv;
 int g_dec_running = 0;
@@ -459,7 +461,7 @@ static void sync_layers(PrSource *s) {
         lo.still = c.is_still;
         lo.fps = s->fps;
         // 弱机降负载：视频层最多吐 12fps（OBS 现在连 1fps 都出不满，多解的全是浪费）
-        lo.fps_cap = c.is_still ? 0.0 : 8.0;
+        lo.fps_cap = c.is_still ? 0.0 : 24.0;
 
         auto layer = std::make_unique<VideoLayer>();
         layer->clip_idx = (int)i;

@@ -119,6 +119,31 @@ std::string media_for(const Clip &c, const std::string &proxy_dir) {
         return stat(f.c_str(), &st) == 0 && S_ISREG(st.st_mode);
     };
 
+    // 0) 极速预览档：代理目录下的 proxy480/（480p30，软解成本只有 720p60 的 1/5）
+    //    和 Kdenlive 的"低分辨率代理优先"一致：能读到就用，读不到退回常规代理
+    {
+        std::string base = proxy_dir;
+        while (!base.empty() && (base.back() == '/' || base.back() == '\\'))
+            base.pop_back();
+        size_t sl = base.find_last_of('/');
+        std::string parent = (sl == std::string::npos) ? std::string() : base.substr(0, sl);
+        std::string dir480 = join(parent.empty() ? base : parent, "proxy480");
+        size_t dot0 = name.find_last_of('.');
+        std::string stem0 = (dot0 == std::string::npos) ? name : name.substr(0, dot0);
+        for (const char *ext : {".mp4", ".mkv", ".mov"}) {
+            std::string f = join(dir480, stem0 + ext);
+            if (readable(f))
+                return f;
+        }
+        // proxy_dir 本身可能已经是 proxy480
+        std::string miss = join(proxy_dir, "proxy480");
+        for (const char *ext : {".mp4", ".mkv", ".mov"}) {
+            std::string f = join(miss, stem0 + ext);
+            if (readable(f))
+                return f;
+        }
+    }
+
     // 1) 同名文件
     std::string same = join(proxy_dir, name);
     if (readable(same))
