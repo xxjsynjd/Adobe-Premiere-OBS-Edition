@@ -29,6 +29,7 @@
 #include <QListWidget>
 #include <QMainWindow>
 #include <QMenu>
+#include <QKeyEvent>
 #include <QMenuBar>
 #include <QMessageBox>
 #include <QMouseEvent>
@@ -133,6 +134,18 @@ public:
 
     std::function<void(double)> onSeek;
     std::function<void(int)> onSelect;
+    // 编辑回调：(片段序号, 原开始, 原结束, 新开始, 新结束)
+    std::function<void(int, double, double, double, double)> onEdit;
+    std::function<void(int, bool)> onDelete;
+
+    // 拖拽状态。拖动过程中只改这里的临时值，松手才落到 tl->clips 上——
+    // 渲染线程一直在读 tl，边拖边写会读到半改的数据。
+    enum DragMode { DragNone, DragMove, DragTrimL, DragTrimR };
+    DragMode drag_ = DragNone;
+    int dragIdx_ = -1;
+    int tmpIdx = -1;
+    double tmpS = 0, tmpE = 0;
+    double dragPressT_ = 0, dragOrigS_ = 0, dragOrigE_ = 0;
 
     int vTracks() const {
         int n = 1;
@@ -221,8 +234,18 @@ protected:
             int r = rowOfVideo(c.track);
             if (r < 0)
                 continue;
-            QRect rc(x0 + (int)(c.start * pps), rulerH + r * trackH + 3,
-                     qMax(6, (int)((c.end - c.start) * pps)), trackH - 6);
+            if (c.deleted) {  // 删掉的片段画成半透明灰影，还能看见、能撤销
+                QRect rc(x0 + (int)(c.start * pps), rulerH + r * trackH + 3,
+                         qMax(6, (int)((c.end - c.start) * pps)), trackH - 6);
+                p.fillRect(rc, QColor(90, 90, 90, 60));
+                p.setPen(QPen(QColor("#555"), 1, Qt::DashLine));
+                p.drawRect(rc);
+                continue;
+            }
+            double cs = (i == tmpIdx && drag_ != DragNone) ? tmpS : c.start;
+            double ce = (i == tmpIdx && drag_ != DragNone) ? tmpE : c.end;
+            QRect rc(x0 + (int)(cs * pps), rulerH + r * trackH + 3,
+                     qMax(6, (int)((ce - cs) * pps)), trackH - 6);
             QColor fill = c.is_text ? QColor("#7a5c2e") : QColor("#3c4a6b");
             if (i == sel) {
                 fill = c.is_text ? QColor("#9a7438") : QColor("#4d6191");
@@ -271,22 +294,52 @@ protected:
         QPointF pt = e->position();
         double t = (pt.x() - headW) / pps;
         t = qBound(0.0, t, qMax(0.0, tl->duration));
-        // 命中片段 → 选中
         int r = (int)((pt.y() - rulerH) / trackH);
         int V = vTracks();
-        sel = -1;
+
+        // 先做命中测试（剪辑区）
+        int hit = -1;
         if (pt.y() >= rulerH && r < V) {
             int track = V - 1 - r;
             for (int i = 0; i < (int)tl->clips.size(); ++i) {
                 const auto &c = tl->clips[i];
+                if (c.deleted)
+                    continue;
                 if (c.track == track && t >= c.start && t < c.end) {
-                    sel = i;
+                    hit = i;
                     break;
                 }
             }
         }
+        sel = hit;
         if (onSelect)
             onSelect(sel);
+
+        if (hit >= 0) {
+            const auto &c = tl->clips[hit];
+            double xL = headW + c.start * pps, xR = headW + c.end * pps;
+            double px = pt.x();
+            // 左右各 7px 是"拉边裁切"热区，中间是整体平移
+            if (px - xL < 7 && px - xL > -3)
+                drag_ = DragTrimL;
+            else if (xR - px < 7 && xR - px > -3)
+                drag_ = DragTrimR;
+            else
+                drag_ = DragMove;
+            dragIdx_ = hit;
+            tmpIdx = hit;
+            tmpS = c.start;
+            tmpE = c.end;
+            dragPressT_ = t;
+            dragOrigS_ = c.start;
+            dragOrigE_ = c.end;
+            setCursor(drag_ == DragMove ? Qt::SizeAllCursor : Qt::SizeHorCursor);
+            update();
+            return;  // 拖动时不挪播放头，免得画面乱跳
+        }
+
+        drag_ = DragNone;
+        tmpIdx = -1;
         pos = t;
         if (onSeek)
             onSeek(t);
@@ -294,13 +347,60 @@ protected:
     }
 
     void mouseMoveEvent(QMouseEvent *e) override {
-        if (!(e->buttons() & Qt::LeftButton) || !tl)
+        if (!tl)
             return;
-        double t = qBound(0.0, (e->position().x() - headW) / pps, qMax(0.0, tl->duration));
+        QPointF pt = e->position();
+        double t = qBound(0.0, (pt.x() - headW) / pps, qMax(0.0, tl->duration));
+
+        if (drag_ != DragNone && dragIdx_ >= 0 && (e->buttons() & Qt::LeftButton)) {
+            double minD = 1.0 / qMax(1.0, tl->fps);  // 最短一帧
+            if (drag_ == DragMove) {
+                double d = t - dragPressT_;
+                double ns = dragOrigS_ + d, ne = dragOrigE_ + d;
+                if (ns < 0) {
+                    ne -= ns;
+                    ns = 0;
+                }
+                tmpS = ns;
+                tmpE = ne;
+            } else if (drag_ == DragTrimL) {
+                tmpS = qBound(0.0, t, dragOrigE_ - minD);
+            } else {
+                tmpE = qMax(dragOrigS_ + minD, t);
+            }
+            update();
+            return;
+        }
+
+        if (!(e->buttons() & Qt::LeftButton))
+            return;
         pos = t;
         if (onSeek)
             onSeek(t);
         update();
+    }
+
+    void mouseReleaseEvent(QMouseEvent *) override {
+        if (drag_ != DragNone && dragIdx_ >= 0) {
+            if (qAbs(tmpS - dragOrigS_) > 1e-6 || qAbs(tmpE - dragOrigE_) > 1e-6) {
+                if (onEdit)
+                    onEdit(dragIdx_, dragOrigS_, dragOrigE_, tmpS, tmpE);
+            }
+            drag_ = DragNone;
+            tmpIdx = -1;
+            dragIdx_ = -1;
+            unsetCursor();
+            update();
+        }
+    }
+
+    void keyPressEvent(QKeyEvent *e) override {
+        if ((e->key() == Qt::Key_Delete || e->key() == Qt::Key_Backspace) && sel >= 0 && onDelete) {
+            onDelete(sel, (e->modifiers() & Qt::ShiftModifier) != 0);
+            e->accept();
+            return;
+        }
+        QWidget::keyPressEvent(e);
     }
 
     void wheelEvent(QWheelEvent *e) override {
@@ -371,6 +471,20 @@ private:
     int sel_ = -1;
     bool playing_ = false;
     int previewW_ = 1280, previewH_ = 720;
+
+    // ── 编辑（撤销栈）──
+    struct TimeVal {
+        double s = 0, e = 0, in = 0;
+    };
+    struct Cmd {
+        int idx = -1;
+        int kind = 0;  // 0 = 改时间, 1 = 删除/恢复
+        TimeVal before, after;
+        bool del_before = false, del_after = false;
+    };
+    std::vector<Cmd> undo_, redo_;
+    QAction *undoAct_ = nullptr, *redoAct_ = nullptr;
+    bool dirty_ = false;
 
     // ── 渲染线程 ──
     std::thread worker_;
@@ -482,6 +596,11 @@ private:
             sel_ = idx;
             fillEffectControls();
         };
+        tlv_->onEdit = [this](int idx, double oS, double oE, double nS, double nE) {
+            commitTimeEdit(idx, oS, oE, nS, nE);
+        };
+        tlv_->onDelete = [this](int idx, bool ripple) { deleteClip(idx, ripple); };
+        tlv_->setFocusPolicy(Qt::StrongFocus);
         scroll->setWidget(tlv_);
         scroll->setStyleSheet("QScrollArea{background:#1e1e1e;border:0}");
         tlDock->setWidget(scroll);
@@ -494,10 +613,21 @@ private:
         proj->addAction(QStringLiteral("打开工程…"), this, [this] { openDialog(); });
         proj->addAction(QStringLiteral("重新载入"), this, [this] { reload(); });
         proj->addSeparator();
+        QAction *saveA = proj->addAction(QStringLiteral("另存工程为…"), this, [this] { saveAs(); });
+        saveA->setShortcut(QKeySequence::SaveAs);
+        proj->addAction(QStringLiteral("另存副本（不弹窗）"), this, [this] { saveAs(true); });
+        proj->addSeparator();
         proj->addAction(QStringLiteral("退出"), this, [this] { close(); });
 
         QMenu *edit = menuBar()->addMenu(QStringLiteral("编辑"));
-        for (const char *n : {"撤销", "重做", "剪切", "复制", "粘贴", "全选"}) {
+        undoAct_ = edit->addAction(QStringLiteral("撤销"), this, [this] { doUndo(); });
+        undoAct_->setShortcut(QKeySequence::Undo);
+        redoAct_ = edit->addAction(QStringLiteral("重做"), this, [this] { doRedo(); });
+        redoAct_->setShortcut(QKeySequence::Redo);
+        undoAct_->setEnabled(false);
+        redoAct_->setEnabled(false);
+        edit->addSeparator();
+        for (const char *n : {"剪切", "复制", "粘贴", "全选"}) {
             QAction *a = edit->addAction(QString::fromUtf8(n));
             a->setEnabled(false);
         }
@@ -517,6 +647,12 @@ private:
         });
         clip->addAction(QStringLiteral("选中上一个片段"), this, [this] { stepClip(-1); });
         clip->addAction(QStringLiteral("选中下一个片段"), this, [this] { stepClip(1); });
+        clip->addSeparator();
+        QAction *delA = clip->addAction(QStringLiteral("删除片段"), this, [this] { deleteClip(sel_, false); });
+        delA->setShortcut(QKeySequence::Delete);
+        QAction *ripA = clip->addAction(QStringLiteral("波纹删除片段"), this,
+                                        [this] { deleteClip(sel_, true); });
+        ripA->setShortcut(QKeySequence(Qt::SHIFT | Qt::Key_Delete));
 
         QMenu *seq = menuBar()->addMenu(QStringLiteral("序列项目"));
         auto *q = seq->addMenu(QStringLiteral("预览质量（节目面板）"));
@@ -590,6 +726,14 @@ private:
         hasProj_ = true;
         sel_ = -1;
         pos_ = 0;
+        // 换了工程，之前的编辑历史就没意义了，否则撤销会撤到另一个工程上
+        undo_.clear();
+        redo_.clear();
+        dirty_ = false;
+        if (undoAct_)
+            undoAct_->setEnabled(false);
+        if (redoAct_)
+            redoAct_->setEnabled(false);
         setWindowTitle(QString("APOE 剪辑编辑器 — %1").arg(QFileInfo(path_).fileName()));
         tlv_->tl = &tl_;
         tlv_->pps = qBound(4.0, (width() - 160.0) / qMax(1.0, tl_.duration), 400.0);
@@ -631,6 +775,199 @@ private:
         for (const auto &w : tl_.warnings)
             lines << QString("⚠ %1").arg(QString::fromStdString(w));
         QMessageBox::information(this, QStringLiteral("序列信息"), lines.join("\n"));
+    }
+
+    // ── 编辑核心 ──
+    TimeVal valOf(int i) const {
+        TimeVal v;
+        if (i >= 0 && i < (int)tl_.clips.size()) {
+            v.s = tl_.clips[i].start;
+            v.e = tl_.clips[i].end;
+            v.in = tl_.clips[i].in_point;
+        }
+        return v;
+    }
+
+    void applyVal(int i, const TimeVal &v) {
+        if (i < 0 || i >= (int)tl_.clips.size())
+            return;
+        auto &c = tl_.clips[i];
+        double minD = 1.0 / qMax(1.0, tl_.fps);
+        c.start = qMax(0.0, v.s);
+        c.end = qMax(c.start + minD, v.e);
+        c.in_point = qMax(0.0, v.in);
+        dirty_ = true;
+    }
+
+    void refreshEditUi() {
+        if (undoAct_)
+            undoAct_->setEnabled(!undo_.empty());
+        if (redoAct_)
+            redoAct_->setEnabled(!redo_.empty());
+        tlv_->refreshSize();
+        tlv_->update();
+        fillEffectControls();
+        if (dirty_)
+            setWindowTitle(QStringLiteral("APOE 剪辑编辑器 — ") + QFileInfo(path_).fileName() +
+                           QStringLiteral(" *"));
+    }
+
+    // 时间轴拖动/裁切回传
+    void commitTimeEdit(int idx, double oS, double oE, double nS, double nE) {
+        if (idx < 0 || idx >= (int)tl_.clips.size())
+            return;
+        Cmd c;
+        c.idx = idx;
+        c.kind = 0;
+        c.before = valOf(idx);
+        c.after = c.before;
+        c.after.s = nS;
+        c.after.e = nE;
+        // 裁头（左边缘左边的部分要跳过去），源入点跟着走
+        double delta = nS - oS;
+        if (delta > 1e-6)
+            c.after.in = qMax(0.0, c.before.in + delta);
+        applyVal(idx, c.after);
+        undo_.push_back(c);
+        redo_.clear();
+        statusBar()->showMessage(
+            QStringLiteral("片段 %1：%2→%3s 改为 %4→%5s").arg(idx).arg(oS, 0, 'f', 2).arg(oE, 0, 'f', 2).arg(nS, 0, 'f', 2).arg(nE, 0, 'f', 2),
+            4000);
+        refreshEditUi();
+        requestFrame(true);
+    }
+
+    void deleteClip(int idx, bool ripple) {
+        if (idx < 0 || idx >= (int)tl_.clips.size())
+            return;
+        auto &c = tl_.clips[idx];
+        if (c.deleted)
+            return;
+        Cmd cmd;
+        cmd.idx = idx;
+        cmd.kind = 1;
+        cmd.del_before = false;
+        cmd.del_after = true;
+        c.deleted = true;
+        undo_.push_back(cmd);
+        redo_.clear();
+        dirty_ = true;
+
+        if (ripple) {
+            // 波纹删除：同轨道、原本在这段之后的片段整体前移它的时长
+            double gap = c.end - c.start;
+            int moved = 0;
+            for (int i = 0; i < (int)tl_.clips.size(); ++i) {
+                auto &o = tl_.clips[i];
+                if (i == idx || o.deleted || o.track != c.track || o.start < c.end - 1e-9)
+                    continue;
+                Cmd m;
+                m.idx = i;
+                m.kind = 0;
+                m.before = valOf(i);
+                m.after = m.before;
+                m.after.s = qMax(0.0, o.start - gap);
+                m.after.e = qMax(m.after.s + 1.0 / qMax(1.0, tl_.fps), o.end - gap);
+                applyVal(i, m.after);
+                undo_.push_back(m);
+                ++moved;
+            }
+            statusBar()->showMessage(QStringLiteral("波纹删除：%1 个后续片段前移 %2s")
+                                         .arg(moved)
+                                         .arg(gap, 0, 'f', 2),
+                                     4000);
+        } else {
+            statusBar()->showMessage(QStringLiteral("已删除片段 %1（Ctrl+Z 可撤销）").arg(idx), 4000);
+        }
+        refreshEditUi();
+    }
+
+    void doUndo() {
+        if (undo_.empty())
+            return;
+        Cmd c = undo_.back();
+        undo_.pop_back();
+        if (c.kind == 0) {
+            applyVal(c.idx, c.before);
+        } else if (c.idx >= 0 && c.idx < (int)tl_.clips.size()) {
+            tl_.clips[c.idx].deleted = c.del_before;
+        }
+        redo_.push_back(c);
+        refreshEditUi();
+        requestFrame(true);
+    }
+
+    void doRedo() {
+        if (redo_.empty())
+            return;
+        Cmd c = redo_.back();
+        redo_.pop_back();
+        if (c.kind == 0) {
+            applyVal(c.idx, c.after);
+        } else if (c.idx >= 0 && c.idx < (int)tl_.clips.size()) {
+            tl_.clips[c.idx].deleted = c.del_after;
+        }
+        undo_.push_back(c);
+        refreshEditUi();
+        requestFrame(true);
+    }
+
+    // 另存工程：保真补丁写回
+    void saveAs(bool quick = false) {
+        if (!hasProj_) {
+            QMessageBox::information(this, QStringLiteral("另存"), QStringLiteral("还没载入工程"));
+            return;
+        }
+        QString def = QFileInfo(path_).dir().filePath(QFileInfo(path_).completeBaseName() +
+                                                     QStringLiteral(" - APOE.prproj"));
+        QString f = def;
+        if (!quick) {
+            f = QFileDialog::getSaveFileName(this, QStringLiteral("另存 Premiere 工程"), def,
+                                             QStringLiteral("Premiere 工程 (*.prproj)"));
+            if (f.isEmpty())
+                return;
+        }
+        std::string plain, err;
+        bool gz = false;
+        if (!pr::load_project_text(path_.toStdString(), plain, gz, err)) {
+            QMessageBox::warning(this, QStringLiteral("另存失败"), QString::fromStdString(err));
+            return;
+        }
+        std::vector<pr::Patch> tps;
+        std::vector<std::string> dels;
+        int changed = 0, removed = 0;
+        for (auto &c : tl_.clips) {
+            if (c.deleted) {
+                if (!c.obj_id.empty()) {
+                    dels.push_back(c.obj_id);
+                    ++removed;
+                }
+                continue;
+            }
+            size_t before = tps.size();
+            pr::clip_time_patches(c, c.start, c.end, c.in_point, tps);
+            if (tps.size() != before)
+                ++changed;
+        }
+        std::string werr;
+        bool ok = pr::save_project_staged(f.toStdString(), plain, gz, tps, dels, werr);
+        if (!ok) {
+            QMessageBox::warning(this, QStringLiteral("另存失败"),
+                                 QString::fromStdString(werr) + "\n目标: " + f);
+            return;
+        }
+        dirty_ = false;
+        setWindowTitle(QStringLiteral("APOE 剪辑编辑器 — ") + QFileInfo(f).fileName());
+        QString msg = QStringLiteral("已另存：\n%1\n\n改动片段 %2 个，删除 %3 个，写入补丁 %4 条。")
+                          .arg(f)
+                          .arg(changed)
+                          .arg(removed)
+                          .arg(tps.size());
+        if (!werr.empty())
+            msg += QStringLiteral("\n\n注意：") + QString::fromStdString(werr);
+        statusBar()->showMessage(msg.simplified(), 8000);
+        if (!quick)
+            QMessageBox::information(this, QStringLiteral("另存完成"), msg);
     }
 
     // ── 播放 ──

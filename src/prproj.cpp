@@ -620,8 +620,15 @@ static void clip_media(const Idx &idx, xl::Node *item, Clip &clip) {
     if (inner) {
         src = idx.child_resolve(inner, "Source", {"VideoMediaSource", "AudioMediaSource"});
         double ip = ticks_of(inner, "InPoint");
-        if (ip >= 0)
+        if (ip >= 0) {
             clip.in_point = ip;
+            xl::Node *inp = inner->child("InPoint").get();
+            if (inp) {
+                clip.in_off = inp->text_off;
+                clip.in_len = inp->text_len;
+                clip.in_tk = (long long)llround(ip * TICKS);
+            }
+        }
     }
     if (!src)
         src = idx.child_resolve(vclip, ".//Source", {"VideoMediaSource", "AudioMediaSource"});
@@ -940,6 +947,8 @@ bool parse_project(const std::string &path, const Options &opt, Timeline &out, s
     for (auto &pair : video_track_index(root, idx)) {
         int track_no = pair.first;
         xl::Node *item = pair.second;
+        xl::Node *sn = fp(item, ".//TrackItem/Start");
+        xl::Node *en = fp(item, ".//TrackItem/End");
         double start = ticks_of(item, ".//TrackItem/Start");
         double end = ticks_of(item, ".//TrackItem/End");
         if (start < 0 || end < 0 || end <= start)
@@ -949,6 +958,19 @@ bool parse_project(const std::string &path, const Options &opt, Timeline &out, s
         c.track = track_no;
         c.start = start;
         c.end = end;
+        // <VideoClipTrackItem ObjectID="272"> 的 ID：删除时要靠它去序列引用表里摘
+        if (const std::string *idp = item->attr("ObjectID"))
+            c.obj_id = *idp;
+        if (sn) {
+            c.start_off = sn->text_off;
+            c.start_len = sn->text_len;
+            c.start_tk = (long long)llround(start * TICKS);
+        }
+        if (en) {
+            c.end_off = en->text_off;
+            c.end_len = en->text_len;
+            c.end_tk = (long long)llround(end * TICKS);
+        }
         clip_media(idx, item, c);
         clip_effects(idx, item, c);
         out.clips.push_back(std::move(c));
@@ -1015,6 +1037,228 @@ bool parse_project(const std::string &path, const Options &opt, Timeline &out, s
     if (missing_a)
         out.warnings.push_back(std::to_string(missing_a) + " 个音频片段没找到文件");
 
+    return true;
+}
+
+
+// ───────────────────────── 写回实现 ─────────────────────────
+std::string ticks_text(double sec) {
+    long long v = (long long)llround(sec * TICKS);
+    return std::to_string(v);
+}
+
+bool load_project_text(const std::string &path, std::string &plain, bool &was_gzip, std::string &err) {
+    // 先看魔数判断是不是 gzip 包过的
+    FILE *f = fopen(path.c_str(), "rb");
+    if (!f) {
+        err = "打不开工程: " + path;
+        return false;
+    }
+    unsigned char m[2] = {0, 0};
+    size_t n = fread(m, 1, 2, f);
+    fclose(f);
+    was_gzip = (n == 2 && m[0] == 0x1f && m[1] == 0x8b);
+    return xl::read_maybe_gz(path, plain, err);
+}
+
+bool apply_patches(const std::string &plain, std::vector<Patch> patches, std::string &out,
+                   std::string &err) {
+    // 从后往前替换：前面的偏移才不会被挪动
+    std::sort(patches.begin(), patches.end(),
+              [](const Patch &a, const Patch &b) { return a.off > b.off; });
+    out = plain;
+    for (const Patch &p : patches) {
+        if (p.len == 0) {
+            err = "补丁长度为 0，无法定位，已跳过";
+            continue;
+        }
+        if (p.off + p.len > out.size()) {
+            err = "补丁越界，已跳过";
+            continue;
+        }
+        out.replace(p.off, p.len, p.text);
+        // 后面的偏移已按倒序处理，这里不需要再调整
+    }
+    return true;
+}
+
+bool save_project(const std::string &dest, const std::string &plain, bool was_gzip,
+                  std::vector<Patch> patches, std::string &err) {
+    std::string patched;
+    if (!apply_patches(plain, std::move(patches), patched, err))
+        return false;
+    if (was_gzip) {
+        std::string gz;
+        if (!xl::gzip_string(patched, gz, err))
+            return false;
+        return xl::write_file(dest, gz, err);
+    }
+    return xl::write_file(dest, patched, err);
+}
+
+void clip_time_patches(const Clip &c, double new_start, double new_end, double new_in,
+                       std::vector<Patch> &out) {
+    if (new_start < 0)
+        new_start = 0;
+    if (new_end <= new_start)
+        new_end = new_start + 0.04;
+    long long s_tk = (long long)llround(new_start * TICKS);
+    long long e_tk = (long long)llround(new_end * TICKS);
+    long long i_tk = (long long)llround((new_in < 0 ? 0 : new_in) * TICKS);
+
+    if (c.start_len > 0) {
+        long long old = c.start_tk;
+        if (s_tk != old) {
+            Patch p;
+            p.off = c.start_off;
+            p.len = c.start_len;
+            p.text = std::to_string(s_tk);
+            out.push_back(p);
+        }
+    }
+    if (c.end_len > 0) {
+        long long old = c.end_tk;
+        if (e_tk != old) {
+            Patch p;
+            p.off = c.end_off;
+            p.len = c.end_len;
+            p.text = std::to_string(e_tk);
+            out.push_back(p);
+        }
+    }
+    if (c.in_len > 0) {
+        long long old = c.in_tk;
+        if (i_tk != old) {
+            Patch p;
+            p.off = c.in_off;
+            p.len = c.in_len;
+            p.text = std::to_string(i_tk);
+            out.push_back(p);
+        }
+    }
+}
+
+
+
+bool save_project_staged(const std::string &dest, const std::string &plain, bool was_gzip,
+                         const std::vector<Patch> &time_patches, const std::vector<std::string> &delete_ids,
+                         std::string &err) {
+    std::string cur;
+    if (!apply_patches(plain, time_patches, cur, err))
+        return false;
+    for (const std::string &id : delete_ids) {
+        std::vector<Patch> ps;
+        std::string e2;
+        if (!removal_patches(cur, id, ps, e2)) {
+            // 单个删不掉不该毁掉整个保存：记一句接着往下走
+            err += (err.empty() ? "" : "；") + e2;
+            continue;
+        }
+        std::string next;
+        if (!apply_patches(cur, ps, next, e2)) {
+            err += (err.empty() ? "" : "；") + e2;
+            continue;
+        }
+        cur.swap(next);
+    }
+    if (was_gzip) {
+        std::string gz;
+        if (!xl::gzip_string(cur, gz, err))
+            return false;
+        return xl::write_file(dest, gz, err);
+    }
+    return xl::write_file(dest, cur, err);
+}
+
+// 从序列 <TrackItems> 引用表里摘掉一条引用。
+// 只重写命中 ObjectRef 的那个 <TrackItems>…</TrackItems> 小块，缩进沿用原样。
+bool removal_patches(const std::string &plain, const std::string &obj_id, std::vector<Patch> &out,
+                     std::string &err) {
+    if (obj_id.empty()) {
+        err = "片段没有 ObjectID，删不了";
+        return false;
+    }
+    // 注意：同一个 ID 在工程里会出现很多次（列宽 Column、效果参数 Param、甚至被转义进
+    // Param 的文本里）。只认 <TrackItem ... ObjectRef="ID"/> 这种自闭合引用行。
+    const std::string needle = "ObjectRef=\"" + obj_id + "\"/>";
+    size_t hit = std::string::npos;
+    size_t from = 0;
+    while (true) {
+        size_t h = plain.find(needle, from);
+        if (h == std::string::npos)
+            break;
+        size_t lb = plain.rfind('<', h);
+        if (lb != std::string::npos && plain.compare(lb, 11, "<TrackItem ") == 0) {
+            hit = h;
+            break;
+        }
+        from = h + 1;
+    }
+    if (hit == std::string::npos) {
+        err = "序列里找不到对这个片段的引用: " + obj_id;
+        return false;
+    }
+    size_t blk_b = plain.rfind("<TrackItems", hit);
+    if (blk_b == std::string::npos) {
+        err = "引用不在 <TrackItems> 块里";
+        return false;
+    }
+    size_t blk_e = plain.find("</TrackItems>", hit);
+    if (blk_e == std::string::npos) {
+        err = "找不到 </TrackItems>";
+        return false;
+    }
+    blk_e += strlen("</TrackItems>");
+
+    std::string block = plain.substr(blk_b, blk_e - blk_b);
+    // 逐行处理：<prefix><TrackItem Index="N" ObjectRef="X"/>
+    std::vector<std::string> lines;
+    std::string rebuilt;
+    size_t p = 0;
+    int new_index = 0;
+    bool removed = false;
+    while (p < block.size()) {
+        size_t nl = block.find('\n', p);
+        std::string line = block.substr(p, (nl == std::string::npos ? block.size() : nl) - p);
+        size_t np = (nl == std::string::npos) ? block.size() : nl + 1;
+
+        if (line.find("<TrackItem ") != std::string::npos && line.find("/>") != std::string::npos) {
+            size_t indent = line.find('<');
+            std::string pad = line.substr(0, indent);
+            if (line.find(needle) != std::string::npos) {
+                removed = true;  // 这条直接丢掉
+            } else {
+                // 抓 ObjectRef 重排 Index
+                size_t rf = line.find("ObjectRef=\"");
+                std::string ref;
+                if (rf != std::string::npos) {
+                    size_t q = rf + strlen("ObjectRef=\"");
+                    size_t q2 = line.find('"', q);
+                    ref = line.substr(q, q2 - q);
+                }
+                rebuilt += pad + "<TrackItem Index=\"" + std::to_string(new_index++) + "\" ObjectRef=\"" +
+                           ref + "\"/>";
+                if (nl != std::string::npos)
+                    rebuilt += "\n";
+            }
+        } else {
+            rebuilt += line;
+            if (nl != std::string::npos)
+                rebuilt += "\n";
+        }
+        p = np;
+    }
+    (void)lines;
+    if (!removed) {
+        err = "引用行没匹配上，未改动";
+        return false;
+    }
+    // 空表（全删光）时留一个空块，Premiere 认
+    Patch pt;
+    pt.off = blk_b;
+    pt.len = blk_e - blk_b;
+    pt.text = rebuilt;
+    out.push_back(pt);
     return true;
 }
 

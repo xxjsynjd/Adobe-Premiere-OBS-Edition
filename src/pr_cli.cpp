@@ -26,7 +26,10 @@ static void usage() {
            "  --map 原名=本机路径  强制映射某个素材（可重复）\n"
            "  --proxy DIR       代理剪辑模式：先到 DIR 找同名代理，找不到再用原素材\n"
            "  --all             按工程帧率把整条时间轴逐帧导出为 png 序列（-o 作前缀）\n"
-           "  -v                详细输出\n");
+           "  -v                详细输出\n"
+           "  --shift N 秒      把第 N 个视频片段整体平移（负数=左移）\n"
+           "  --trim N 入 出     把第 N 个视频片段改成 [入,出]（秒）\n"
+           "  --save 目标.prproj 连同 --shift/--trim 一起另存（保真补丁写回）\n");
 }
 
 int main(int argc, char **argv) {
@@ -38,12 +41,29 @@ int main(int argc, char **argv) {
     bool list_only = false, verbose = false, all = false;
     std::string out_png, audio_out;
     double t = -1, state_t = -1;
+    int shift_idx = -1, trim_idx = -1, del_idx = -1;
+    bool ripple = false;
+    double shift_sec = 0, trim_in = -1, trim_out = -1;
+    std::string save_path;
     int cw = 0, ch = 0;
     pr::Options opt;
 
     for (int i = 2; i < argc; ++i) {
         std::string a = argv[i];
-        if (a == "--list")
+        if (a == "--delete" && i + 1 < argc) {
+            del_idx = atoi(argv[++i]);
+        } else if (a == "--ripple")
+            ripple = true;
+        else if (a == "--shift" && i + 2 < argc) {
+            shift_idx = atoi(argv[++i]);
+            shift_sec = atof(argv[++i]);
+        } else if (a == "--trim" && i + 3 < argc) {
+            trim_idx = atoi(argv[++i]);
+            trim_in = atof(argv[++i]);
+            trim_out = atof(argv[++i]);
+        } else if (a == "--save" && i + 1 < argc)
+            save_path = argv[++i];
+        else if (a == "--list")
             list_only = true;
         else if (a == "-v")
             verbose = true;
@@ -127,6 +147,104 @@ int main(int argc, char **argv) {
         if (!n)
             printf("（该时刻没有片段）\n");
         return 0;
+    }
+
+    // ── 编辑验证：--shift / --trim / --save（保真补丁写回） ──
+    if (del_idx >= 0) {
+        if (del_idx >= (int)tl.clips.size()) {
+            fprintf(stderr, "没有第 %d 个片段\n", del_idx);
+            return 1;
+        }
+        const pr::Clip &c = tl.clips[del_idx];
+        std::string plain, werr;
+        bool was_gz = false;
+        if (!pr::load_project_text(proj, plain, was_gz, werr)) {
+            fprintf(stderr, "读工程失败: %s\n", werr.c_str());
+            return 1;
+        }
+        std::vector<pr::Patch> patches;
+        if (!pr::removal_patches(plain, c.obj_id, patches, werr)) {
+            fprintf(stderr, "删除失败: %s\n", werr.c_str());
+            return 1;
+        }
+        double gap = c.end - c.start;
+        printf("删除片段 %d %s（ObjectID=%s, %.3f→%.3fs）\n", del_idx, c.name().c_str(), c.obj_id.c_str(),
+               c.start, c.end);
+        if (ripple) {
+            int moved = 0;
+            for (int i = 0; i < (int)tl.clips.size(); ++i) {
+                if (i == del_idx)
+                    continue;
+                const pr::Clip &o = tl.clips[i];
+                if (o.track != c.track || o.start < c.end)
+                    continue;
+                pr::clip_time_patches(o, o.start - gap, o.end - gap, o.in_point, patches);
+                ++moved;
+            }
+            printf("波纹：同轨后续 %d 个片段前移 %.3fs\n", moved, gap);
+        }
+        if (!save_path.empty()) {
+            if (!pr::save_project(save_path, plain, was_gz, patches, werr)) {
+                fprintf(stderr, "写回失败: %s\n", werr.c_str());
+                return 1;
+            }
+            printf("已另存: %s\n", save_path.c_str());
+        }
+        return 0;
+    }
+
+    if (shift_idx >= 0 || trim_idx >= 0 || !save_path.empty()) {
+        std::vector<pr::Patch> patches;
+        if (shift_idx >= 0) {
+            if (shift_idx >= (int)tl.clips.size()) {
+                fprintf(stderr, "没有第 %d 个片段（共 %zu 个）\n", shift_idx, tl.clips.size());
+                return 1;
+            }
+            const pr::Clip &c = tl.clips[shift_idx];
+            double ns = c.start + shift_sec, ne = c.end + shift_sec;
+            if (ns < 0) {
+                ne -= ns;
+                ns = 0;
+            }
+            pr::clip_time_patches(c, ns, ne, c.in_point, patches);
+            printf("片段 %d %s: %.3f→%.3fs  平移 %+.3fs ⇒ %.3f→%.3fs\n", shift_idx, c.name().c_str(),
+                   c.start, c.end, shift_sec, ns, ne);
+        }
+        if (trim_idx >= 0) {
+            if (trim_idx >= (int)tl.clips.size()) {
+                fprintf(stderr, "没有第 %d 个片段\n", trim_idx);
+                return 1;
+            }
+            const pr::Clip &c = tl.clips[trim_idx];
+            if (trim_out <= trim_in) {
+                fprintf(stderr, "--trim 出点必须大于入点\n");
+                return 1;
+            }
+            // 时间轴区间 [入,出]，同时按差值推进源入点（裁头）
+            double delta = trim_in - c.start;
+            double new_in = c.in_point + delta;
+            if (new_in < 0)
+                new_in = 0;
+            pr::clip_time_patches(c, trim_in, trim_out, new_in, patches);
+            printf("片段 %d %s: %.3f→%.3fs 改到 %.3f→%.3fs（源入点 %.3f）\n", trim_idx, c.name().c_str(),
+                   c.start, c.end, trim_in, trim_out, new_in);
+        }
+        printf("生成补丁 %zu 条\n", patches.size());
+        if (!save_path.empty()) {
+            std::string plain, werr;
+            bool was_gz = false;
+            if (!pr::load_project_text(proj, plain, was_gz, werr)) {
+                fprintf(stderr, "读工程失败: %s\n", werr.c_str());
+                return 1;
+            }
+            if (!pr::save_project(save_path, plain, was_gz, patches, werr)) {
+                fprintf(stderr, "写回失败: %s\n", werr.c_str());
+                return 1;
+            }
+            printf("已另存: %s（原 %s，gzip=%d）\n", save_path.c_str(), std::to_string(plain.size()).c_str(),
+                   (int)was_gz);
+            return 0;
+        }
     }
 
     if (list_only || (t < 0 && !all)) {

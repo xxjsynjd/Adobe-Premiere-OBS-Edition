@@ -26,6 +26,11 @@ using NodeP = std::shared_ptr<Node>;
 struct Node {
     std::string tag;
     std::string text;  // 直接子文本（已解码实体，未 trim）
+    // 该文本在**原始 XML 字符串**里的字节区间（解码前）。
+    // 回写工程时就靠它做定位替换：只动这几个字节，其余原样保留，
+    // 这样 Premiere 的 ObjectID 交叉引用、属性顺序、未知节点全都不受影响。
+    size_t text_off = 0;
+    size_t text_len = 0;
     std::vector<std::pair<std::string, std::string>> attrs;
     std::vector<NodeP> kids;
     Node *parent = nullptr;
@@ -233,10 +238,16 @@ private:
                 size_t e = s_.find('<', p_);
                 if (e == std::string::npos)
                     e = s_.size();
+                size_t tb = p_;
                 std::string raw = s_.substr(p_, e - p_);
                 p_ = e;
-                if (self)
+                if (self) {
+                    if (self->text_len == 0 && !raw.empty()) {
+                        self->text_off = tb;
+                        self->text_len = raw.size();
+                    }
                     self->text += decode_entities(raw);
+                }
             }
         }
     }
@@ -367,6 +378,53 @@ inline bool read_maybe_gz(const std::string &path, std::string &out, std::string
     if (raw.size() > 2 && (unsigned char)raw[0] == 0x1f && (unsigned char)raw[1] == 0x8b)
         return gunzip_string(raw, out, err);
     out.swap(raw);
+    return true;
+}
+
+
+// ───────────────────────── 写回（gzip / 明文自适应） ─────────────────────────
+// 回写原则：不重新序列化整棵 XML。只在原文本上做定位替换，
+// 未识别的节点、属性顺序、ObjectID 引用一律原样保留，最大程度兼容 Premiere。
+inline bool gzip_string(const std::string &in, std::string &out, std::string &err) {
+    z_stream zs;
+    memset(&zs, 0, sizeof(zs));
+    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 16 + MAX_WBITS, 8, Z_DEFAULT_STRATEGY) != Z_OK) {
+        err = "deflateInit2 失败";
+        return false;
+    }
+    zs.next_in = (Bytef *)in.data();
+    zs.avail_in = (uInt)in.size();
+    out.clear();
+    std::vector<char> buf(1 << 20);
+    int ret = Z_OK;
+    while (ret != Z_STREAM_END) {
+        zs.next_out = (Bytef *)buf.data();
+        zs.avail_out = (uInt)buf.size();
+        ret = deflate(&zs, Z_FINISH);
+        if (ret != Z_OK && ret != Z_STREAM_END && ret != Z_BUF_ERROR) {
+            deflateEnd(&zs);
+            err = std::string("deflate 失败: ") + (zs.msg ? zs.msg : "?");
+            return false;
+        }
+        out.append(buf.data(), buf.size() - zs.avail_out);
+    }
+    deflateEnd(&zs);
+    return true;
+}
+
+inline bool write_file(const std::string &path, const std::string &data, std::string &err) {
+    FILE *f = fopen(path.c_str(), "wb");
+    if (!f) {
+        err = "写不了文件: " + path;
+        return false;
+    }
+    size_t n = fwrite(data.data(), 1, data.size(), f);
+    fflush(f);
+    fclose(f);
+    if (n != data.size()) {
+        err = "写入不完整: " + path;
+        return false;
+    }
     return true;
 }
 

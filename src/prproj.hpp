@@ -58,6 +58,16 @@ struct Clip {
 
     int source_w = 0, source_h = 0;
 
+    // ── 回写定位（解压后 XML 文本里的字节区间）──
+    // Start/End 在 <VideoClipTrackItem><ClipTrackItem><TrackItem> 里，
+    // InPoint 在源片段 <VideoClip><Clip> 里。留 0 表示没找到、不可编辑。
+    size_t start_off = 0, start_len = 0;
+    size_t end_off = 0, end_len = 0;
+    size_t in_off = 0, in_len = 0;
+    std::string obj_id;   // 这个 <VideoClipTrackItem ObjectID="..."> 的 ID，用于从序列里摘引用
+    // 解析时的原始 tick 值（用来判断"有没有真的改过"，避免无意义写回）
+    long long start_tk = -1, end_tk = -1, in_tk = -1;
+
     // Motion（静态值 = 没有关键帧时的兜底）
     double pos_x = 0.5, pos_y = 0.5;
     double scale = 100.0, scale_w = 100.0;
@@ -76,10 +86,12 @@ struct Clip {
     bool is_text = false;
     bool is_still = false;
     bool has_audio = false;
+    // 编辑器里被删掉（保存时从序列引用表摘除）。不物理移除，这样撤销只要清标记。
+    bool deleted = false;
 
     double duration() const { return end > start ? end - start : 0.0; }
     std::string name() const { return base_name(local_path.empty() ? raw_path : local_path); }
-    bool usable() const { return is_text || !local_path.empty(); }
+    bool usable() const { return !deleted && (is_text || !local_path.empty()); }
 
     bool has_time_remap() const { return time_map.size() >= 1; }
     bool has_speed() const { return speed > 100.01 || speed < 99.99; }
@@ -153,5 +165,45 @@ std::string resolve_media(const std::string &raw_path, const std::string &projec
 
 // 是否静帧扩展名
 bool is_image_ext(const std::string &path);
+
+// ───────────── 写回（保真补丁式） ─────────────
+// 只替换原 XML 里被点到的那几个字节，其余原样保留。
+// 千万别改成"整棵 DOM 重新序列化"——Premiere 的 ObjectID 交叉引用、属性顺序、
+// 未识别的节点都在里面，重生一遍大概率打不开或者丢工程结构。
+struct Patch {
+    size_t off = 0;    // 原始 XML 文本中的字节偏移
+    size_t len = 0;    // 原文本长度
+    std::string text;  // 替换成什么
+};
+
+// 读工程原文（自动 gunzip），写回时用它当底稿
+bool load_project_text(const std::string &path, std::string &plain, bool &was_gzip, std::string &err);
+
+// 把 patches 按偏移从后往前套到 plain 上
+bool apply_patches(const std::string &plain, std::vector<Patch> patches, std::string &out,
+                   std::string &err);
+
+// 另存工程：apply_patches +（原来是什么就压回什么）写盘
+bool save_project(const std::string &dest, const std::string &plain, bool was_gzip,
+                  std::vector<Patch> patches, std::string &err);
+
+// 秒 → Premiere tick 文本
+std::string ticks_text(double sec);
+
+// 给一个片段生成「改时间」补丁（start/end/in_point，值没变就不写）
+void clip_time_patches(const Clip &c, double new_start, double new_end, double new_in,
+                       std::vector<Patch> &out);
+
+// 分阶段写回：先套时间补丁，再逐个摘引用（删除）。
+// 必须分阶段——删除补丁是"整块 <TrackItems> 重写"，同一轨道删多个时偏移会互相打架。
+bool save_project_staged(const std::string &dest, const std::string &plain, bool was_gzip,
+                         const std::vector<Patch> &time_patches, const std::vector<std::string> &delete_ids,
+                         std::string &err);
+
+// 从序列的 <TrackItems> 引用表里摘掉某个 clip（删除 / 波纹删除用）。
+// 只重写那一小段 <TrackItems> 块并把 Index 重排，片段节点本身留成孤儿——
+// Premiere 对"没被任何 TrackItems 引用的片段节点"是容忍的（素材库里天天都是这种）。
+bool removal_patches(const std::string &plain, const std::string &obj_id, std::vector<Patch> &out,
+                     std::string &err);
 
 }  // namespace pr
