@@ -39,7 +39,9 @@
 #include <QHeaderView>
 #include <QImage>
 #include <QLabel>
+#include <QDrag>
 #include <QListWidget>
+#include <QPixmap>
 #include <QMainWindow>
 #include <QMenu>
 #include <QKeyEvent>
@@ -134,6 +136,40 @@ protected:
     }
 };
 
+// ───────────── 左「效果面板」：可以往效果控件 / 时间轴片段上拖 ─────────────
+class FxLibList : public QListWidget {
+public:
+    explicit FxLibList(QWidget *parent = nullptr) : QListWidget(parent) {
+        setDragEnabled(true);
+        setDragDropMode(QAbstractItemView::DragOnly);
+        setDefaultDropAction(Qt::CopyAction);
+    }
+
+protected:
+    void startDrag(Qt::DropActions) override {
+        QListWidgetItem *it = currentItem();
+        if (!it)
+            return;
+        QVariant v = it->data(Qt::UserRole);
+        if (!v.isValid())          // 灰掉的「尚未实现」项拖不出去
+            return;
+        auto *mime = new QMimeData;
+        mime->setData(QStringLiteral("application/x-apoe-fxlib"), v.toString().toUtf8());
+        auto *drag = new QDrag(this);
+        drag->setMimeData(mime);
+        QPixmap pm(190, 26);
+        pm.fill(QColor(45, 45, 48));
+        QPainter pt(&pm);
+        pt.setPen(QColor("#e8e8e8"));
+        pt.drawText(pm.rect().adjusted(6, 0, -6, 0), Qt::AlignVCenter | Qt::AlignLeft,
+                    pt.fontMetrics().elidedText(it->text(), Qt::ElideRight, 178));
+        pt.end();
+        drag->setPixmap(pm);
+        drag->setHotSpot(QPoint(8, 13));
+        drag->exec(Qt::CopyAction);
+    }
+};
+
 // ───────────────────────── 时间轴 ─────────────────────────
 class TimelineView : public QWidget {
 public:
@@ -158,6 +194,8 @@ public:
     std::function<void(const std::set<int> &)> onSelectMulti;
     // 效果插件拖到片段上：(片段序号, mime 内容)
     std::function<void(int, const std::string &)> onDropFx;
+    // 左「效果面板」的内置效果拖到片段上：(片段序号, motion/opacity/timewarp)
+    std::function<void(int, const std::string &)> onDropLib;
     // 编辑回调：(片段序号, 原开始, 原结束, 新开始, 新结束)
     std::function<void(int, double, double, double, double)> onEdit;
     std::function<void(int, bool)> onDelete;
@@ -520,14 +558,16 @@ protected:
 
     // ── 从这里接收从「效果插件」表拖来的效果（PR 里是把效果拖到时间轴）──
     void dragEnterEvent(QDragEnterEvent *e) override {
-        if (e->mimeData()->hasFormat(QStringLiteral("application/x-apoe-fx")))
+        if (e->mimeData()->hasFormat(QStringLiteral("application/x-apoe-fx")) ||
+            e->mimeData()->hasFormat(QStringLiteral("application/x-apoe-fxlib")))
             e->acceptProposedAction();
         else
             e->ignore();
     }
 
     void dragMoveEvent(QDragMoveEvent *e) override {
-        if (e->mimeData()->hasFormat(QStringLiteral("application/x-apoe-fx")))
+        if (e->mimeData()->hasFormat(QStringLiteral("application/x-apoe-fx")) ||
+            e->mimeData()->hasFormat(QStringLiteral("application/x-apoe-fxlib")))
             e->acceptProposedAction();
         else
             e->ignore();
@@ -535,7 +575,10 @@ protected:
 
     void dropEvent(QDropEvent *e) override {
         const QString fmt = QStringLiteral("application/x-apoe-fx");
-        if (!tl || !onDropFx || !e->mimeData()->hasFormat(fmt)) {
+        const QString libFmt = QStringLiteral("application/x-apoe-fxlib");
+        const bool isFx = e->mimeData()->hasFormat(fmt);
+        const bool isLib = e->mimeData()->hasFormat(libFmt);
+        if (!tl || (!isFx && !isLib) || (isFx && !onDropFx) || (isLib && !onDropLib)) {
             e->ignore();
             return;
         }
@@ -555,6 +598,30 @@ protected:
                     break;
                 }
             }
+        }
+        if (isLib) {
+            // 左「效果面板」拖下来的内置效果
+            const QString kind = QString::fromUtf8(e->mimeData()->data(libFmt));
+            if (hit < 0) {
+                std::vector<int> v(selSet.begin(), selSet.end());
+                if (v.empty() && sel >= 0)
+                    v.push_back(sel);
+                for (int i : v)
+                    onDropLib(i, kind.toStdString());
+                if (!v.empty()) {
+                    e->acceptProposedAction();
+                    update();
+                } else {
+                    e->ignore();
+                }
+                return;
+            }
+            sel = hit;
+            selSet = {hit};
+            onDropLib(hit, kind.toStdString());
+            e->acceptProposedAction();
+            update();
+            return;
         }
         if (hit < 0) {
             // 落在轨道空白处：用当前选中的片段（多选也行）
@@ -718,22 +785,23 @@ private:
 
         // 左：效果面板
         auto *fxDock = new QDockWidget(QStringLiteral("效果面板"), this);
-        fxList_ = new QListWidget;
+        fxList_ = new FxLibList;
         struct FxItem {
             const char *name;
             bool supported;
+            const char *key;   // 能拖时的 payload；nullptr = 拖不出去
         };
         const FxItem items[] = {
-            {"运动（位置/缩放/旋转/锚点）", true},
-            {"不透明度", true},
-            {"时间重映射（变速/定帧）", true},
-            {"裁剪", false},
-            {"变换", false},
-            {"基本 3D", false},
-            {"亮度与对比度", false},
-            {"Lumetri 颜色", false},
-            {"音频增益", false},
-            {"文字（PR 字幕）", false},
+            {"运动（位置/缩放/旋转/锚点）", true, "motion"},
+            {"不透明度", true, "opacity"},
+            {"时间重映射（变速/定帧）", true, "timewarp"},
+            {"裁剪", false, nullptr},
+            {"变换", false, nullptr},
+            {"基本 3D", false, nullptr},
+            {"亮度与对比度", false, nullptr},
+            {"Lumetri 颜色", false, nullptr},
+            {"音频增益", false, nullptr},
+            {"文字（PR 字幕）", false, nullptr},
         };
         for (const auto &it : items) {
             auto *li = new QListWidgetItem(QString::fromUtf8(it.name));
@@ -742,6 +810,9 @@ private:
                 li->setToolTip(QStringLiteral("该效果当前版本尚未实现"));
             } else {
                 li->setForeground(QColor(kText));
+                li->setToolTip(QStringLiteral("拖到「效果控件」或时间轴的片段上"));
+                if (it.key)
+                    li->setData(Qt::UserRole, QString::fromUtf8(it.key));
             }
             fxList_->addItem(li);
         }
@@ -790,6 +861,7 @@ private:
             selMulti_ = s;
             fillEffectControls();
         };
+        tlv_->onDropLib = [this](int idx, const std::string &kind) { applyBuiltinFx(idx, kind); };
         tlv_->onDropFx = [this](int idx, const std::string &payload) {
             addFxPayload(idx, payload);
         };
@@ -834,8 +906,11 @@ private:
         addDockWidget(Qt::RightDockWidgetArea, fxpDock);
         fxpDock->setMinimumWidth(320);
         if (ecDock_) {
-            tabifyDockWidget(ecDock_, onnxDock);
+            // 「效果控件」要常驻可见（拖效果进来就是看这里），别再跟 ONNX/效果插件
+            // 挤成一排 tab —— 那样默认只露「效果插件」，用户拖过去根本找不到落点。
+            splitDockWidget(ecDock_, onnxDock, Qt::Vertical);
             tabifyDockWidget(onnxDock, fxpDock);
+            ecDock_->raise();
         }
     }
 
@@ -1416,6 +1491,74 @@ private:
                                      .arg((int)a.params.size()));
     }
 
+    // 左「效果面板」拖进来的内置效果：运动 / 不透明度 / 时间重映射。
+    // 运动和不透明度是每段素材自带的组，拖进来只在效果控件里展开并定位；
+    // 时间重映射不一样 —— 它默认没有，拖进来才真的建一条 100% 的映射曲线。
+    void applyBuiltinFx(int idx, const std::string &kindIn) {
+        if (idx < 0 || idx >= (int)tl_.clips.size())
+            return;
+        const QString kind = QString::fromStdString(kindIn);
+        auto &c = tl_.clips[idx];
+        QString what;
+        bool created = false;
+        if (kind == QStringLiteral("timewarp")) {
+            what = QStringLiteral("时间重映射");
+            if (c.time_map.empty()) {
+                const double dur = qMax(0.001, c.end - c.start);
+                pr::Key k0, k1;
+                k0.t = 0.0;
+                k0.v = c.in_point;
+                k1.t = dur;
+                k1.v = c.in_point + dur;
+                c.time_map.keys = {k0, k1};
+                dirty_ = true;
+                created = true;
+            }
+        } else if (kind == QStringLiteral("motion")) {
+            what = QStringLiteral("运动");
+        } else if (kind == QStringLiteral("opacity")) {
+            what = QStringLiteral("不透明度");
+        } else {
+            return;
+        }
+        sel_ = idx;
+        selMulti_ = {idx};
+        tlv_->sel = idx;
+        tlv_->selSet = {idx};
+        fillEffectControls();
+        // 展开并定位到那一组
+        QTreeWidgetItem *target = nullptr;
+        for (int i = 0; i < fxTree_->topLevelItemCount() && !target; ++i) {
+            QTreeWidgetItem *top = fxTree_->topLevelItem(i);
+            if (!top)
+                continue;
+            if (top->text(0) == what) {
+                target = top;
+                break;
+            }
+            for (int j = 0; j < top->childCount(); ++j) {
+                QTreeWidgetItem *ch = top->child(j);
+                if (ch && ch->text(0) == what) {
+                    target = ch;
+                    break;
+                }
+            }
+        }
+        if (target) {
+            target->setExpanded(true);
+            fxTree_->setCurrentItem(target);
+            fxTree_->scrollToItem(target);
+        }
+        tlv_->update();
+        requestFrame(true);
+        statusBar()->showMessage(
+            created ? QStringLiteral("「%1」已启用（100% 线性映射）：片段 %2")
+                          .arg(what)
+                          .arg(idx)
+                    : QStringLiteral("「%1」已在片段 %2 的效果控件里（内置组）").arg(what).arg(idx),
+            6000);
+    }
+
     void addFxToSelection(const std::string &payload) {
         std::set<int> targets = selMulti_;
         if (sel_ >= 0)
@@ -1481,15 +1624,25 @@ private:
     bool eventFilter(QObject *obj, QEvent *ev) override {
         if (fxTree_ && (obj == fxTree_ || obj == fxTree_->viewport())) {
             const QString fmt = QStringLiteral("application/x-apoe-fx");
+            const QString libFmt = QStringLiteral("application/x-apoe-fxlib");
             if (ev->type() == QEvent::DragEnter || ev->type() == QEvent::DragMove) {
                 auto *de = static_cast<QDragMoveEvent *>(ev);
-                if (de->mimeData() && de->mimeData()->hasFormat(fmt)) {
+                if (de->mimeData() && (de->mimeData()->hasFormat(fmt) ||
+                                       de->mimeData()->hasFormat(libFmt))) {
                     de->acceptProposedAction();
                     return true;
                 }
             } else if (ev->type() == QEvent::Drop) {
                 auto *de = static_cast<QDropEvent *>(ev);
-                if (de->mimeData() && de->mimeData()->hasFormat(fmt)) {
+                if (!de->mimeData())
+                    return QMainWindow::eventFilter(obj, ev);
+                if (de->mimeData()->hasFormat(libFmt)) {
+                    const QByteArray d = de->mimeData()->data(libFmt);
+                    applyBuiltinFx(sel_, std::string(d.constData(), (size_t)d.size()));
+                    de->acceptProposedAction();
+                    return true;
+                }
+                if (de->mimeData()->hasFormat(fmt)) {
                     addFxToSelection(std::string(de->mimeData()->data(fmt).constData(),
                                                  (size_t)de->mimeData()->data(fmt).size()));
                     de->acceptProposedAction();

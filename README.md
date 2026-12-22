@@ -502,3 +502,33 @@ param.gain=0.35
 - 保存瞬间源日志出现 `[prproj] 工程文件有变化，自动重载`，OBS 画面跟着更新
 
 > 顺带：`APOE_AUTO_EDITOR=1` 环境变量可在启动 3 秒后自动弹编辑器，默认关闭，只在无人值守调试时用。
+
+## 1.7.4 · 左「效果面板」能拖了（拖到效果控件 / 时间轴片段都行）
+
+现象：从左侧「效果面板」往下拖，鼠标是禁止符，拖不动。
+
+原因有两条，都是真的：
+
+| 问题 | 说明 |
+|---|---|
+| 左面板是纯展示列表 | `fxList_` 就是个 `QListWidget`，没实现 `startDrag`，压根没有拖拽能力 |
+| 「效果控件」默认看不见 | 它被 `tabifyDockWidget` 和「ONNX 推理」「效果插件」挤成一排 tab，默认露出的是「效果插件」，用户拖过去找不到落点 |
+| 右「效果插件」永远是空表 | `doScan()` 不建目录，`~/.config/obs-studio/plugin_config/obs-prproj-source/fx` 不存在时表就是空的（看起来也像"拖不动"） |
+
+改法：
+
+- 新类 `FxLibList : QListWidget`，`startDrag` 拖出 `application/x-apoe-fxlib`，payload 是 `motion` / `opacity` / `timewarp`；灰色「尚未实现」的项不设 payload，拖不出去
+- `TimelineView` 与「效果控件」的 eventFilter 都接受这个 mime；落到片段上会顺手选中该片段
+- 语义按 PR 来：**运动 / 不透明度**是每段素材自带的组，拖进去 = 在效果控件里展开并定位那一组；**时间重映射**默认没有，拖进去才真的建一条 100% 线性映射曲线（`key(0)=in_point`、`key(dur)=in_point+dur`），随后出现在效果控件里
+- 右侧改成 `splitDockWidget(ecDock_, onnxDock, Vertical)` + `tabify(onnx, fxp)`：**效果控件常驻在上**，ONNX/效果插件在下面做 tab
+- `doScan()` 先 `QDir().mkpath(dir)`，目录不存在也建出来
+
+真机验收（Termux aarch64 · OBS 33）：
+
+| 拖拽 | 结果 |
+|---|---|
+| 左「运动」→ 时间轴 V13 片段 | 片段被选中，状态栏「「运动」已在片段 13 的效果控件里（内置组）」 |
+| 左「运动」→ 右上「效果控件」 | 效果控件展开该片段的运动组（位置/缩放/宽度/旋转/锚点/不透明度） |
+| 左「时间重映射」→ V13 片段 | 状态栏「「时间重映射」已启用（100% 线性映射）：片段 13」，效果控件出现该组 |
+
+> 「效果插件」表要有内容，得往 `~/.config/obs-studio/plugin_config/obs-prproj-source/fx/` 里放可执行文件（`fx::scan_dir` 扫的是可执行文件，不是脚本名列表）。

@@ -17,6 +17,7 @@
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
+#include <QDir>
 #include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -233,6 +234,9 @@ private:
     }
 
     void doScan() {
+        // 目录不存在就先建出来：否则表永远是空的，用户会以为"拖不动"
+        if (!dir_->text().trimmed().isEmpty())
+            QDir().mkpath(dir_->text().trimmed());
         found_ = fx::scan_dir(dir_->text().toStdString(), 1200);
         for (auto &p : found_) {
             auto &m = vals_[p.path];
