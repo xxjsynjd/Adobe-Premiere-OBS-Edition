@@ -8,6 +8,8 @@
 // UI 只投"最新请求"，渲染完再回主线程画，绝不阻塞事件循环。
 #include "editor.hpp"
 
+#include <obs-module.h>
+
 #include "../compose.hpp"
 
 #include <QAction>
@@ -16,6 +18,7 @@
 #include <QGuiApplication>
 #include <QDockWidget>
 #include <QElapsedTimer>
+#include <QEvent>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontDatabase>
@@ -49,6 +52,9 @@
 #include <cstdio>
 #include <mutex>
 #include <thread>
+
+// 由 obs_prproj_source.cpp 提供（全局链接，注意在 namespace 外声明）
+bool apoe_last_project(std::string &proj, std::string &media_root, std::string &proxy_dir);
 
 namespace apoe {
 namespace {
@@ -880,6 +886,84 @@ private:
 
 PrEditor *gEditor = nullptr;
 
+// ───────────────────────── 源右键菜单注入 ─────────────────────────
+// OBS 没有给插件留源右键菜单的扩展点，但源列表就是个普通 QListWidget，
+// 右键弹的是普通 QMenu。这里装一个 QApplication 级事件过滤器，在 QMenu
+// 显示后补一项「剪辑编辑器…」（只补同时含「属性」「滤镜」的那个菜单）。
+static bool menuTextIs(const QString &text, const char *zh, const char *en)
+{
+    return text.contains(QString::fromUtf8(zh), Qt::CaseInsensitive) ||
+           text.contains(QString::fromLatin1(en), Qt::CaseInsensitive);
+}
+
+// 精确匹配（去掉 & 助记符）：中文版「属性」在部分打包里译成「设置」，两个都认
+static bool menuTextExact(const QString &text, const char *zh, const char *en)
+{
+    QString t = text;
+    t.remove(QChar('&'));
+    t = t.trimmed();
+    return t == QString::fromUtf8(zh) || t.compare(QString::fromLatin1(en), Qt::CaseInsensitive) == 0;
+}
+
+static bool isPropsItem(const QString &t)
+{
+    return menuTextExact(t, "属性", "Properties") || menuTextExact(t, "设置", "Settings");
+}
+
+static void decorate_source_menu(QMenu *menu)
+{
+    if (!menu || menu->property("apoe_injected").toBool())
+        return;
+    bool hasProps = false, hasFilters = false;
+    for (QAction *a : menu->actions()) {
+        const QString t = a->text();
+        if (isPropsItem(t))
+            hasProps = true;
+        if (menuTextIs(t, "滤镜", "Filters"))
+            hasFilters = true;
+    }
+    if (!hasProps || !hasFilters)
+        return;
+    blog(LOG_INFO, "[prproj] 源右键菜单已注入「剪辑编辑器…」");
+    menu->setProperty("apoe_injected", true);
+
+    auto *act = new QAction(QStringLiteral("剪辑编辑器…"), menu);
+    act->setObjectName("apoe_open_editor_action");
+    // 插到「属性」上方，跟 OBS 自家的源操作放一起
+    QAction *before = nullptr;
+    for (QAction *a : menu->actions()) {
+        if (menuTextIs(a->text(), "滤镜", "Filters")) {
+            before = a;
+            break;
+        }
+    }
+    if (before)
+        menu->insertAction(before, act);
+    else
+        menu->addAction(act);
+
+    QObject::connect(act, &QAction::triggered, menu, [] {
+        std::string p, m, x;
+        apoe_last_project(p, m, x);
+        open_editor(p.c_str(), m.c_str(), x.c_str());
+    });
+}
+
+class SourceMenuHook : public QObject {
+public:
+    bool eventFilter(QObject *obj, QEvent *ev) override
+    {
+        if (ev->type() == QEvent::Show) {
+            if (auto *menu = qobject_cast<QMenu *>(obj)) {
+                QTimer::singleShot(0, menu, [menu] { decorate_source_menu(menu); });
+            }
+        }
+        return QObject::eventFilter(obj, ev);
+    }
+};
+
+SourceMenuHook *gMenuHook = nullptr;
+
 }  // namespace
 
 void open_editor(const char *project_path, const char *media_root, const char *proxy_dir) {
@@ -898,6 +982,18 @@ void open_editor(const char *project_path, const char *media_root, const char *p
     } else if (gEditor->windowTitle().isEmpty()) {
         gEditor->setWindowTitle(QStringLiteral("APOE 剪辑编辑器"));
     }
+}
+
+void install_source_menu_hook()
+{
+    if (gMenuHook)
+        return;
+    if (!qApp) {
+        QTimer::singleShot(500, [] { install_source_menu_hook(); });
+        return;
+    }
+    gMenuHook = new SourceMenuHook;
+    qApp->installEventFilter(gMenuHook);
 }
 
 }  // namespace apoe

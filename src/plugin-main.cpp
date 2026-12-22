@@ -28,9 +28,10 @@ bool obs_module_load(void)
 {
     obs_register_source(&prproj_source_info);
 #ifdef APOE_WITH_EDITOR
-    // OBS 不开放「源图标右键菜单」的扩展点，所以编辑器挂到主菜单「工具」
+    // 两个入口：工具菜单（官方 API）+ 源右键菜单（Qt 事件过滤器注入，见 editor.cpp）
     obs_frontend_add_tools_menu_item("APOE 剪辑编辑器…", apoe_open_editor_cb, nullptr);
-    blog(LOG_INFO, "[prproj] 剪辑编辑器已挂到 工具 菜单");
+    apoe::install_source_menu_hook();
+    blog(LOG_INFO, "[prproj] 剪辑编辑器：工具菜单 + 源右键菜单 已就位");
 #endif
     blog(LOG_INFO, "[prproj] 插件载入成功（libobs API %d）", LIBOBS_API_MAJOR_VER);
     return true;
