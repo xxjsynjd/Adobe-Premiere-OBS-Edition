@@ -36,6 +36,7 @@ struct LayerOpts {
     double opacity = 100;
     bool still = false;   // 静帧（-loop 1）
     double fps = 30;
+    double fps_cap = 0;   // >0：解码/输出帧率上限（弱机降负载用，0 = 不限制）
 };
 
 std::string build_layer_argv_shell(const LayerOpts &o, bool realtime);

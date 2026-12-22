@@ -79,6 +79,7 @@ struct VideoLayer {
     pr::Placement pl;
     double start = 0, end = 0;
     bool dynamic = false;
+    bool still = false, still_got = false;
     double last_grab = -1e9;
 
     // 待上传的帧：tick 只写这里，纹理创建/更新一律放在 render 里做
@@ -148,7 +149,12 @@ struct AudioLayer {
             kill(-pid, SIGKILL);
             kill(pid, SIGKILL);
             int st = 0;
-            waitpid(pid, &st, WNOHANG);
+            for (int i = 0; i < 60; ++i) {   // 真回收，别留 <defunct>
+                pid_t r = waitpid(pid, &st, WNOHANG);
+                if (r == pid || r < 0)
+                    break;
+                usleep(3000);
+            }
             pid = -1;
         }
         ring.clear();
@@ -187,6 +193,14 @@ struct PrSource {
     std::thread ath;
     std::vector<pr::AudioClip> aclips;   // 音频片段快照（amu 保护，音频线程只读它）
     std::atomic<double> aduration{0.0};
+
+    double rscale = 1.0;   // 内部合成缩放（对外尺寸不变）
+    gs_texrender_t *tr = nullptr;   // 降采样合成的中间 FBO
+
+    // 出图健康度
+    int64_t rstat_t0 = 0;
+    int rstat_n = 0;
+    int64_t rstat_us = 0;
 
     std::vector<std::unique_ptr<VideoLayer>> vlayers;
     std::vector<std::unique_ptr<AudioLayer>> alayers;
@@ -348,6 +362,9 @@ static void do_load(PrSource *s) {
         blog(LOG_INFO, "[prproj] 代理剪辑：命中 %d/%d（目录: %s）", hit, total, s->proxy_dir.c_str());
     }
 
+    // 画布属性直接决定源的输出尺寸（留空 = 工程尺寸）。
+    // 4K 工程建议填 1280x720：解码/合成/上传全按 720p 走，场景里把源放大到铺满即可，
+    // 比让插件自己输出 3840 再缩便宜一倍多。
     s->canvas_w = s->tl.width;
     s->canvas_h = s->tl.height;
     int cw = 0, ch = 0;
@@ -355,8 +372,7 @@ static void do_load(PrSource *s) {
         s->canvas_w = cw - cw % 2;
         s->canvas_h = ch - ch % 2;
     }
-    s->canvas_w -= s->canvas_w % 2;
-    s->canvas_h -= s->canvas_h % 2;
+    s->rscale = 1.0;
     s->fps = s->tl.fps > 0 ? s->tl.fps : 30.0;
 
     for (const auto &w : s->tl.warnings) {
@@ -420,7 +436,9 @@ static void sync_layers(PrSource *s) {
         if (c.is_text || c.local_path.empty())
             continue;
 
-        pr::Placement pl = pr::placement_of(c, s->canvas_w, s->canvas_h, s->tl.width, s->tl.height);
+        int iw = (int)lround((double)s->canvas_w * s->rscale);
+        int ih = (int)lround((double)s->canvas_h * s->rscale);
+        pr::Placement pl = pr::placement_of(c, iw, ih, s->tl.width, s->tl.height);
         pr::LayerOpts lo;
         lo.file = pr::media_for(c, s->use_proxy ? s->proxy_dir : "");
         lo.in_sec = pr::source_time_at(c, t);
@@ -433,13 +451,19 @@ static void sync_layers(PrSource *s) {
         lo.opacity = c.opacity;
         lo.still = c.is_still;
         lo.fps = s->fps;
+        // 弱机降负载：视频层最多吐 12fps（OBS 现在连 1fps 都出不满，多解的全是浪费）
+        lo.fps_cap = c.is_still ? 0.0 : 12.0;
 
         auto layer = std::make_unique<VideoLayer>();
         layer->clip_idx = (int)i;
+        layer->still = c.is_still;
         layer->pl = pl;
         layer->start = c.start;
         layer->end = c.end;
-        layer->dynamic = c.animated();
+        // 只有"素材时间在变"（变速/时间重映射）才需要逐帧抓帧；
+        // 位置/缩放/透明度这类几何动画完全可以走流式解码 + 每帧重算矩阵，
+        // 否则每帧都要 fork 15 个 ffmpeg —— 这才是之前卡成 PPT 的真凶
+        layer->dynamic = c.has_time_remap() || c.has_speed();
         if (layer->dynamic) {
             // 动画层：起一个解码 worker，tick 只投请求（4K 一帧要好几秒，绝不能占着 tick）
             VideoLayer *raw = layer.get();
@@ -542,7 +566,9 @@ static void request_dynamic_layer(PrSource *s, VideoLayer *l) {
 
     const pr::Clip &c = s->tl.clips[l->clip_idx];
     pr::ClipState st = pr::state_at(c, s->pos);
-    pr::Placement pl = pr::placement_of(c, st, s->canvas_w, s->canvas_h, s->tl.width, s->tl.height);
+    int iw = (int)lround((double)s->canvas_w * s->rscale);
+    int ih = (int)lround((double)s->canvas_h * s->rscale);
+    pr::Placement pl = pr::placement_of(c, st, iw, ih, s->tl.width, s->tl.height);
     pr::LayerOpts lo;
     lo.file = pr::media_for(c, s->use_proxy ? s->proxy_dir : "");
     lo.in_sec = pr::source_time_at(c, s->pos);
@@ -591,9 +617,15 @@ static void pump_video(PrSource *s) {
             request_dynamic_layer(s, l.get());
             continue;
         }
+        if (l->still && l->still_got)
+            continue;   // 静帧（PNG）拿到一帧就够了，别再占解码器
         pr::Frame f;
         if (!l->dec.poll(l->last_seq, f))
             continue;
+        if (l->still) {
+            l->still_got = true;
+            l->dec.set_paused(true);   // 挂起子进程，后面只画纹理
+        }
         l->pend = std::move(f);
         l->pend_pl = l->pl;
         l->has_pend = true;
@@ -795,6 +827,10 @@ static void pr_destroy(void *data) {
         std::lock_guard<std::mutex> lk(s->mu);
         destroy_video_layers(s);
         destroy_audio_layers(s);
+        if (s->tr) {
+            gs_texrender_destroy(s->tr);
+            s->tr = nullptr;
+        }
     }
     delete s;
 }
@@ -831,57 +867,133 @@ static void pr_tick(void *data, float seconds) {
 
 static void pr_render(void *data, gs_effect_t *effect) {
     auto *s = (PrSource *)data;
+    int64_t t_r0 = (int64_t)os_gettime_ns();
     std::lock_guard<std::mutex> lk(s->mu);
 
-    // 黑底
-    gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
-    if (solid) {
-        gs_technique_t *tech = gs_effect_get_technique(solid, "Solid");
-        vec4 black = {0.0f, 0.0f, 0.0f, 1.0f};
-        gs_effect_set_vec4(gs_effect_get_param_by_name(solid, "color"), &black);
-        gs_technique_begin(tech);
-        gs_technique_begin_pass(tech, 0);
-        gs_draw_sprite(nullptr, 0, s->canvas_w, s->canvas_h);
-        gs_technique_end_pass(tech);
-        gs_technique_end(tech);
+    const bool down = s->rscale < 0.999;
+    int iw = (int)lround((double)s->canvas_w * s->rscale);
+    int ih = (int)lround((double)s->canvas_h * s->rscale);
+    if (iw < 2 || ih < 2) {
+        iw = s->canvas_w;
+        ih = s->canvas_h;
     }
 
-    if (!s->loaded)
-        return;
+    // 降采样合成：15 层先在小 FBO 里叠（sprite 填充量按面积降 9 倍），
+    // 最后一次放大贴到画布。平板是软件渲染，填充率就是命门。
+    bool in_fbo = false;
+    if (down) {
+        if (!s->tr)
+            s->tr = gs_texrender_create(GS_RGBA, GS_ZS_NONE);
+        if (s->tr) {
+            gs_texrender_reset(s->tr);
+            if (gs_texrender_begin(s->tr, (uint32_t)iw, (uint32_t)ih)) {
+                in_fbo = true;
+                vec4 black = {0.0f, 0.0f, 0.0f, 1.0f};
+                gs_clear(GS_CLEAR_COLOR, &black, 1.0f, 0);
+            }
+        }
+    }
 
-    for (auto &l : s->vlayers) {
-        // 纹理上传放在这里：render 有 graphics 上下文，纹理才真正生效
-        if (l->has_pend) {
-            l->pl = l->pend_pl;
-            upload_layer_texture(l.get(), l->pend);
-            l->has_pend = false;
+    if (!in_fbo) {
+        // 黑底（全分辨率直接画）
+        gs_effect_t *solid = obs_get_base_effect(OBS_EFFECT_SOLID);
+        if (solid) {
+            gs_technique_t *tech = gs_effect_get_technique(solid, "Solid");
+            vec4 black = {0.0f, 0.0f, 0.0f, 1.0f};
+            gs_effect_set_vec4(gs_effect_get_param_by_name(solid, "color"), &black);
+            gs_technique_begin(tech);
+            gs_technique_begin_pass(tech, 0);
+            gs_draw_sprite(nullptr, 0, s->canvas_w, s->canvas_h);
+            gs_technique_end_pass(tech);
+            gs_technique_end(tech);
         }
-        if (!l->tex)
-            continue;
-        // 透明度动画/静态半透明：ffmpeg 那边已经把 alpha 写进 RGBA，
-        // 这里用 straight-alpha 混合，否则半透层会发灰
-        bool need_alpha = false;
-        if (l->clip_idx >= 0 && l->clip_idx < (int)s->tl.clips.size()) {
-            pr::ClipState st = pr::state_at(s->tl.clips[l->clip_idx], s->pos);
-            need_alpha = st.opacity < 99.9;
+    }
+
+    if (s->loaded) {
+        for (auto &l : s->vlayers) {
+            // 纹理上传放在这里：render 有 graphics 上下文，纹理才真正生效
+            if (l->has_pend) {
+                l->pl = l->pend_pl;
+                upload_layer_texture(l.get(), l->pend);
+                l->has_pend = false;
+            }
+            if (!l->tex)
+                continue;
+            // 逐帧重算几何：关键帧动画（位置/缩放/透明度）实时生效
+            pr::Placement dpl = l->pl;
+            bool need_alpha = false;
+            double st_cache = 100.0;
+            if (l->clip_idx >= 0 && l->clip_idx < (int)s->tl.clips.size()) {
+                const pr::Clip &c = s->tl.clips[l->clip_idx];
+                pr::ClipState st = pr::state_at(c, s->pos);
+                dpl = pr::placement_of(c, st, iw, ih, s->tl.width, s->tl.height);
+                need_alpha = st.opacity < 99.9;
+                st_cache = st.opacity;
+            }
+            if (st_cache < 0.5)
+                continue;  // 全透明层：不画，省一次全屏混合
+            if (need_alpha) {
+                gs_blend_state_push();
+                gs_blend_function(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
+            }
+            // 用 base effect 手动画（obs_source_draw 在这个 build 上不出图）
+            gs_effect_t *de = obs_get_base_effect(OBS_EFFECT_DEFAULT);
+            gs_eparam_t *imgp = de ? gs_effect_get_param_by_name(de, "image") : nullptr;
+            if (de && imgp) {
+                gs_effect_set_texture(imgp, l->tex);
+                gs_matrix_push();
+                gs_matrix_translate3f((float)dpl.ox, (float)dpl.oy, 0.0f);
+                uint32_t dw = (uint32_t)(dpl.box_w > 2.0 ? dpl.box_w : 2.0);
+                uint32_t dh = (uint32_t)(dpl.box_h > 2.0 ? dpl.box_h : 2.0);
+                while (gs_effect_loop(de, "Draw"))
+                    gs_draw_sprite(l->tex, 0, dw, dh);
+                gs_matrix_pop();
+            }
+            if (need_alpha)
+                gs_blend_state_pop();
         }
-        if (need_alpha) {
-            gs_blend_state_push();
-            gs_blend_function(GS_BLEND_SRCALPHA, GS_BLEND_INVSRCALPHA);
-        }
-        // 用 base effect 手动画（obs_source_draw 在这个 build 上不出图）
+    }
+
+    if (in_fbo) {
+        gs_texrender_end(s->tr);
+        gs_texture_t *t = gs_texrender_get_texture(s->tr);
         gs_effect_t *de = obs_get_base_effect(OBS_EFFECT_DEFAULT);
         gs_eparam_t *imgp = de ? gs_effect_get_param_by_name(de, "image") : nullptr;
-        if (de && imgp) {
-            gs_effect_set_texture(imgp, l->tex);
+        if (t && imgp) {
+            // texrender_end 只恢复了投影，视口还是 FBO 的小尺寸 ——
+            // 不显式改回来，贴图会被裁在左上角那一小块
+            gs_set_viewport(0, 0, s->canvas_w, s->canvas_h);
+            gs_ortho(0.0f, (float)s->canvas_w, (float)s->canvas_h, 0.0f, -100.0f, 100.0f);
+            gs_effect_set_texture(imgp, t);
             gs_matrix_push();
-            gs_matrix_translate3f((float)l->pl.ox, (float)l->pl.oy, 0.0f);
+            gs_matrix_identity();
+            gs_blend_state_push();
+            gs_blend_function(GS_BLEND_ONE, GS_BLEND_ZERO);   // 直接覆盖，不做混合
             while (gs_effect_loop(de, "Draw"))
-                gs_draw_sprite(l->tex, 0, (uint32_t)l->tex_w, (uint32_t)l->tex_h);
+                gs_draw_sprite(t, 0, (uint32_t)s->canvas_w, (uint32_t)s->canvas_h);
+            gs_blend_state_pop();
             gs_matrix_pop();
         }
-        if (need_alpha)
-            gs_blend_state_pop();
+    }
+
+    // 出图健康度：真实渲染帧率 + 单帧耗时（弱机优化的唯一可信指标）
+    {
+        int64_t now = (int64_t)os_gettime_ns();
+        ++s->rstat_n;
+        s->rstat_us += (now - t_r0) / 1000;
+        if (!s->rstat_t0)
+            s->rstat_t0 = now;
+        if (now - s->rstat_t0 >= 5000000000LL) {
+            double sec = (double)(now - s->rstat_t0) / 1e9;
+            blog(LOG_INFO,
+                 "[prproj] 出图 %.1fs：%d 帧（%.2f fps）/ 平均 %.2f ms/帧（对外 %dx%d，内部 %dx%d，%zu 层）",
+                 sec, s->rstat_n, s->rstat_n / sec,
+                 (double)s->rstat_us / (double)s->rstat_n / 1000.0, s->canvas_w, s->canvas_h, iw, ih,
+                 s->vlayers.size());
+            s->rstat_t0 = now;
+            s->rstat_n = 0;
+            s->rstat_us = 0;
+        }
     }
     UNUSED_PARAMETER(effect);
 }

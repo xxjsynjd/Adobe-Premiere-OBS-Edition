@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/wait.h>
+#include <sys/resource.h>
 #include <unistd.h>
 #include <zlib.h>
 
@@ -31,6 +32,9 @@ static std::string build_filter(const LayerOpts &o) {
     int sw = o.out_w > 1 ? o.out_w - o.out_w % 2 : bw;
     int sh = o.out_h > 1 ? o.out_h - o.out_h % 2 : bh;
 
+    // 帧率上限放在最前：先丢帧，再缩放/旋转，CPU 最省
+    if (o.fps_cap > 0.5)
+        chain.push_back("fps=" + fmt_d(o.fps_cap));
     if (sw > 1 && sh > 1)
         chain.push_back("scale=" + std::to_string(sw) + ":" + std::to_string(sh) + ":flags=lanczos");
     chain.push_back("setsar=1");
@@ -101,6 +105,7 @@ static bool spawn(const std::string &shell_cmd, pid_t &pid, int &rfd) {
             dup2(devnull, STDERR_FILENO);
             close(devnull);
         }
+        setpriority(PRIO_PROCESS, 0, 10);  // 画面解码让路给音频泵
         execl("/bin/sh", "sh", "-c", shell_cmd.c_str(), (char *)nullptr);
         _exit(127);
     }
@@ -116,8 +121,15 @@ static void kill_proc(pid_t pid) {
         return;
     kill(-pid, SIGKILL);
     kill(pid, SIGKILL);
+    // 必须真回收：之前用 WNOHANG 一次性尝试，SIGKILL 还没落地就返回，
+    // 十几分钟下来 op 进程下堆了两百多个 <defunct>，内存和进程表全被占住
     int st = 0;
-    waitpid(pid, &st, WNOHANG);
+    for (int i = 0; i < 60; ++i) {
+        pid_t r = waitpid(pid, &st, WNOHANG);
+        if (r == pid || r < 0)
+            return;
+        usleep(3000);
+    }
 }
 
 static bool read_full(int fd, uint8_t *buf, size_t n) {
