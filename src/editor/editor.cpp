@@ -198,7 +198,9 @@ public:
     int rowOfVideo(int track) const { return vTracks() - 1 - track; }
 
     void refreshSize() {
-        setMinimumSize(sizeHint());
+        // 只 resize，不 setMinimumSize：否则时间轴内容的最小高度会被轨道数顶死，
+        // QScrollArea 再把它传导成 dock 的最小高度，用户就压不下来了。
+        // 滚动范围由 resize 出来的尺寸决定，够用。
         resize(sizeHint());
         update();
     }
@@ -596,7 +598,8 @@ public:
         setWindowTitle(QStringLiteral("APOE 剪辑编辑器"));
         if (QScreen *scr = QGuiApplication::primaryScreen()) {
             QSize a = scr->availableGeometry().size();
-            resize(qMin(1600, (int)(a.width() * 0.92)), qMin(1000, (int)(a.height() * 0.92)));
+            // 高度别再压 1000：4K/平板竖屏还原后都够用，横向仍留 1600 的习惯上限
+            resize(qMin(1600, (int)(a.width() * 0.92)), (int)(a.height() * 0.95));
         } else {
             resize(1500, 900);
         }
@@ -700,7 +703,7 @@ private:
         v->addWidget(bar);
 
         mon_ = new ProgramMonitor;
-        mon_->setMinimumSize(480, 270);
+        mon_->setMinimumSize(320, 180);
         v->addWidget(mon_, 1);
 
         scrub_ = new QSlider(Qt::Horizontal);
@@ -796,7 +799,7 @@ private:
         scroll->setStyleSheet("QScrollArea{background:#1e1e1e;border:0}");
         tlDock->setWidget(scroll);
         addDockWidget(Qt::BottomDockWidgetArea, tlDock);
-        tlDock->setMinimumHeight(280);
+        tlDock->setMinimumHeight(170);
 
         // 右下方：ONNX 推理（GPU 后端：CUDA / TensorRT / DirectML）
         auto *onnxDock = new QDockWidget(QStringLiteral("ONNX 推理"), this);
