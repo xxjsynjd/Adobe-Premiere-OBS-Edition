@@ -34,6 +34,7 @@
 #include "compose.hpp"
 #include "decoder.hpp"
 #include "onnx/onnx_stage.hpp"
+#include "fx/fx_stage.hpp"
 #include "onnx/onnx_cfg_file.hpp"
 #include "prproj.hpp"
 
@@ -519,6 +520,23 @@ static inline void onnx_touch(pr::Frame &f, apoe::onnx::Stage at) {
     rt.process(f.rgba.data(), f.w, f.h, at, nullptr);
 }
 
+// ── 外部效果插件链 ──
+// 跟 onnx_touch 一样：只判一次原子位，开销可忽略；真正的进程往返在工作线程里。
+static inline void fx_touch(pr::Frame &f, apoe::fx::Stage at) {
+    auto &rt = apoe::fx::Runtime::get();
+    if (!rt.active_for(at))
+        return;
+    if (f.rgba.empty() || f.w <= 0 || f.h <= 0)
+        return;
+    rt.process(f.rgba.data(), f.w, f.h, at, nullptr);
+}
+
+// 两个像素级后处理按固定顺序跑：先外挂效果链（用户自己写的），再 ONNX。
+static inline void pix_touch(pr::Frame &f, apoe::onnx::Stage o, apoe::fx::Stage x) {
+    fx_touch(f, x);
+    onnx_touch(f, o);
+}
+
 static void upload_layer_texture(VideoLayer *l, pr::Frame &f) {
     // 只在 pr_render 里调用：那里本来就在 graphics 上下文中
     if (!l->tex || l->tex_w != f.w || l->tex_h != f.h) {
@@ -649,7 +667,7 @@ static void pump_video(PrSource *s) {
                 l->pend = std::move(f);
                 l->pend_pl = pl;
                 l->has_pend = true;
-                onnx_touch(l->pend, apoe::onnx::Stage::Decode);
+                pix_touch(l->pend, apoe::onnx::Stage::Decode, apoe::fx::Stage::Decode);
             }
             request_dynamic_layer(s, l.get());
             continue;
@@ -676,7 +694,7 @@ static void pump_video(PrSource *s) {
         l->pend = std::move(f);
         l->pend_pl = l->pl;
         l->has_pend = true;
-        onnx_touch(l->pend, apoe::onnx::Stage::Decode);
+        pix_touch(l->pend, apoe::onnx::Stage::Decode, apoe::fx::Stage::Decode);
         l->last_upd = (int64_t)os_gettime_ns();
         --budget;
     }
@@ -880,11 +898,32 @@ static void onnx_boot_once() {
     });
 }
 
+// 启动时把 fx.ini 里的效果链装回去（同样只在第一次 create 时做一次）。
+static void fx_boot_once() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        apoe::fx::Cfg cfg;
+        std::string err;
+        std::string path = apoe::fx::default_cfg_path();
+        if (!apoe::fx::load_cfg(path, cfg, err))
+            return;
+        if (cfg.stage == apoe::fx::Stage::Off || cfg.plugins.empty())
+            return;
+        std::string e2;
+        if (!apoe::fx::Runtime::get().configure(cfg, e2))
+            blog(LOG_WARNING, "[apoe-fx] 效果链启动失败: %s", e2.c_str());
+        else
+            blog(LOG_INFO, "[apoe-fx] 已启用（%s，%d 个插件）", apoe::fx::stage_name(cfg.stage),
+                 (int)cfg.plugins.size());
+    });
+}
+
 static void *pr_create(obs_data_t *settings, obs_source_t *source) {
     auto *s = new PrSource();
     s->source = source;
     s->last_tick_ns = os_gettime_ns();
     onnx_boot_once();
+    fx_boot_once();
     pr_update(s, settings);
     s->ath = std::thread(audio_thread_main, s);
     return s;
@@ -987,7 +1026,7 @@ static void pr_render(void *data, gs_effect_t *effect) {
             // 纹理上传放在这里：render 有 graphics 上下文，纹理才真正生效
             if (l->has_pend) {
                 l->pl = l->pend_pl;
-                onnx_touch(l->pend, apoe::onnx::Stage::Render);
+                pix_touch(l->pend, apoe::onnx::Stage::Render, apoe::fx::Stage::Render);
                 upload_layer_texture(l.get(), l->pend);
                 l->has_pend = false;
             }

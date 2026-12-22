@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(obs-prproj-source VERSION 1.4.0 LANGUAGES CXX)
+project(obs-prproj-source VERSION 1.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,7 +10,8 @@ find_package(Threads REQUIRED)
 find_package(ZLIB REQUIRED)
 
 set(CORE src/prproj.cpp src/decoder.cpp src/compose.cpp src/audio_mix.cpp
-        src/onnx/onnx_session.cpp src/onnx/onnx_stage.cpp src/onnx/onnx_cfg_file.cpp)
+        src/onnx/onnx_session.cpp src/onnx/onnx_stage.cpp src/onnx/onnx_cfg_file.cpp
+        src/fx/fx_proc.cpp src/fx/fx_plugin.cpp src/fx/fx_stage.cpp)
 
 # ── ONNX 推理（可选）──
 # 只要 onnxruntime 的 *头文件* 就能编；运行库是 LoadLibrary/dlopen 现找的，不链接。
@@ -42,7 +43,7 @@ if(PR_BUILD_PLUGIN)
     set(PLUGIN_SRC src/plugin-main.cpp src/obs_prproj_source.cpp ${CORE})
     if(APOE_WITH_EDITOR)
         find_package(Qt6 COMPONENTS Widgets REQUIRED)
-        list(APPEND PLUGIN_SRC src/editor/editor.cpp src/editor/onnx_panel.cpp)
+        list(APPEND PLUGIN_SRC src/editor/editor.cpp src/editor/onnx_panel.cpp src/editor/fx_panel.cpp)
     endif()
     add_library(obs-prproj-source MODULE ${PLUGIN_SRC})
     target_include_directories(obs-prproj-source PRIVATE src)

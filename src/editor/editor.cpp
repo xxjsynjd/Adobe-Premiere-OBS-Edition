@@ -12,6 +12,7 @@
 
 #include "../compose.hpp"
 #include "onnx_panel.hpp"
+#include "fx_panel.hpp"
 
 #include <QAction>
 #include <QActionGroup>
@@ -634,8 +635,15 @@ private:
         onnxDock->setWidget(apoe::editor::make_onnx_panel(onnxDock, grab));
         addDockWidget(Qt::RightDockWidgetArea, onnxDock);
         onnxDock->setMinimumWidth(320);
-        if (ecDock_)
+        // 效果插件（读指定目录下的可执行文件）
+        auto *fxDock = new QDockWidget(QStringLiteral("效果插件"), this);
+        fxDock->setWidget(apoe::editor::make_fx_panel(fxDock, grab));
+        addDockWidget(Qt::RightDockWidgetArea, fxDock);
+        fxDock->setMinimumWidth(320);
+        if (ecDock_) {
             tabifyDockWidget(ecDock_, onnxDock);
+            tabifyDockWidget(onnxDock, fxDock);
+        }
     }
 
     void buildMenus() {

@@ -329,3 +329,32 @@ Windows 把 `onnxruntime.dll` 放到 `obs64.exe` 同级即可；用 GPU 版时�
 
 ### 实测
 云主机 Ubuntu 22.04 + ORT 1.22：`fake_matting.onnx`（1×3×64×96 → 1×1×64×96）单帧 0.17–0.30ms，mask 均值 0.6000 与 Python onnxruntime 完全一致；`id.onnx` 在 Auto/CUDA/TensorRT/DirectML 四种选择下都正确回退到 CPU 并出结果（本机无 GPU）。
+
+## 1.5.0 · 效果插件：目录里的可执行文件就是效果
+
+不再把效果写死在插件里：**指定一个目录，里面每个可执行文件都是一个效果插件**，链起来挂在解码/渲染两处。
+
+### 协议只有三条
+| 约定 | 说明 |
+|---|---|
+| `--apoe-probe` | 往 stdout 打一行 JSON 自报家门（`name` / `version` / `desc` / `params`），退出 0；不打也能用，名字取文件名 |
+| 逐帧 | 从 stdin 读 `W*H*4` 字节 RGBA8，往 stdout 写同样长度的一帧，然后 flush |
+| 尺寸 | 命令行 `--w --h --fps`，同时也在 `APOE_FX_W/H/FPS/FMT` 环境变量里；参数是 `APOE_PARAM_<key>` |
+
+规矩：stdout 只放帧数据、日志一律走 stderr；管道要循环读满；一个进程一直跑，别每帧重启。
+
+所以写效果不用碰 C++ ABI，bash / Python / C / Rust 都行，崩了也只死自己那个进程（链会自动重启，`stats.restarts` 里有计数）。仓库里 `examples/fx/` 有两个可直接用的例子（反色、灰度）。
+
+### 目录
+`$APOE_FX_DIR` > `<配置目录>/obs-studio/plugin_config/obs-prproj-source/fx`（Windows 在 `%APPDATA%` 下）。
+面板里也能选目录、点扫描、勾选、上下移（顺序 = 链的顺序），阶段选 `关闭 / 解码后 / 渲染时 / 两者`。
+
+### 为什么挂上去之后预览不跟着卡
+`process()` 在渲染线程里只做两件事：把**当前帧原图**拷进 `in_buf`、把**上一次的结果**拷回 `rgba`，全程 memcpy，一根管道都不碰。真正跟插件进程来回的是内部工作线程：
+
+- 画面滞后一帧（33ms）；
+- 插件慢到 5fps 也无所谓，中间帧直接被覆盖（`stats.dropped` 计数），OBS 自己的出帧率不受影响；
+- 插件崩了 → 读管道 EOF → 链停掉、`restarts++`，下一帧重建；连不上会 50ms 退避，不空转烧 CPU。
+
+### 实测
+云主机 Ubuntu 22.04，96×64 RGBA：`10-invert.py → 20-gray.py` 两级链，单帧 3.9–7.2ms（Python，纯逐像素）。输入 (10,20,30) 稳定输出 (237,237,237)：invert 得 (245,235,225)，灰度加权 `0.299R+0.587G+0.114B` 得 236.8 → 237。
