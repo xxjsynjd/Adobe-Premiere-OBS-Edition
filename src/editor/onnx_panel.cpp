@@ -23,6 +23,7 @@
 #include <QSettings>
 #include <QSpacerItem>
 #include <QSpinBox>
+#include <QScrollArea>
 #include <QVBoxLayout>
 #include <QCheckBox>
 #include <QDoubleSpinBox>
@@ -78,7 +79,15 @@ private:
     double lastMs_ = 0;
 
     void buildUi() {
-        auto *v = new QVBoxLayout(this);
+        // 内容放进滚动区：不然这几个 GroupBox 叠起来的 minimumSizeHint 会把
+        // 整个 dock（进而整个窗口）的最小高度顶到 1185 —— 4K 屏也压不下来。
+        auto *outer = new QVBoxLayout(this);
+        outer->setContentsMargins(0, 0, 0, 0);
+        auto *sa = new QScrollArea(this);
+        sa->setWidgetResizable(true);
+        sa->setFrameShape(QFrame::NoFrame);
+        auto *host = new QWidget;
+        auto *v = new QVBoxLayout(host);
         v->setContentsMargins(8, 8, 8, 8);
         v->setSpacing(6);
 
@@ -225,7 +234,13 @@ private:
         hint->setStyleSheet(QStringLiteral("color:#8a8a8a"));
         rv->addWidget(hint);
         v->addWidget(rBox, 1);
+
+        sa->setWidget(host);
+        outer->addWidget(sa);
     }
+
+    // dock 里能被压到这么小，内容自己滚动
+    QSize minimumSizeHint() const override { return QSize(260, 160); }
 
     // 把界面上的值收成一份 Cfg
     apoe::onnx::Cfg cfgFromUi() const {

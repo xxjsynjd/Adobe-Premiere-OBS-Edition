@@ -79,6 +79,9 @@ protected:
 
 class FxPanel : public QWidget {
 public:
+    // 插件表 + 参数表单再高，dock 也能被压到这么小（内容自己在滚动区里）
+    QSize minimumSizeHint() const override { return QSize(300, 170); }
+
     explicit FxPanel(QWidget *parent) : QWidget(parent) {
         build();
         loadSettings();

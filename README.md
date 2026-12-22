@@ -468,3 +468,37 @@ param.gain=0.35
 最后一条是设备上真正卡住的地方：日志里 `dlopen failed: cannot locate symbol "obs_frontend_add_tools_menu_item"` → `Module ... not loaded` → 连 `prproj_timeline` 源都创建失败。改成运行时查找后，插件正常载入（libobs API 33），源也回来。
 
 另外：不正常退出会在 `~/.config/obs-studio/.sentinel/` 留 `run_*` 目录，下次启动 OBS 会弹"安全模式"对话框并阻塞（日志停在 `Crash or unclean shutdown detected`）。排查时把这目录删掉即可。
+
+## 1.7.2 · 编辑器窗口不再被"锁死"高度
+
+现象：编辑器一开就顶到屏幕外，下面的时间轴、对话框按钮全看不到。改了几处 `setMinimumSize` 也只是好一点。
+
+真因不是某个 widget 写死，而是**几个 dock 的 `minimumSizeHint()` 叠起来**把窗口最小高度顶到 **1438px**（`xprop WM_NORMAL_HINTS` 实测 `program specified minimum size: 1479 by 1438`，屏幕只有 2160×1215），窗口必然溢出：
+
+| 位置 | 原来 | 现在 |
+|---|---|---|
+| 右侧「ONNX 推理」dock | `min=320x1185`（几个 GroupBox 叠加） | 内容进 `QScrollArea`，`minimumSizeHint()` 返回 `260x160` → **187** |
+| 右侧「效果插件」dock | `min=446x523` | `minimumSizeHint()` 返回 `300x170` |
+| 初始 `resize` | 高度压 `qMin(1000, …)` | 去掉上限，直接按屏幕 95% |
+| 时间轴 dock | `setMinimumHeight(280)` | `240`（先压到 170，实测太矮抓不住片段，回调到 240） |
+| 节目面板 | `setMinimumSize(480,270)` | `320x180` |
+| `TimelineView::refreshSize` | 每次都 `setMinimumSize(sizeHint())` | 只 `resize`，不锁最小尺寸 |
+
+结果：窗口最小高度 1438 → **846**，实际窗口 `1600x1154`，底边 1188 < 1215，完全在屏内。
+
+## 1.7.3 · 修两个编辑逻辑：保存/重开不还原、拖片段画面跟着跳
+
+| 现象 | 真因 | 修法 |
+|---|---|---|
+| 拖动片段 → Ctrl+S → 重开，位置回到原样 | 「另存」默认写 `<工程> - APOE.prproj`，成功后**不更新 `path_`**；用户再打开原工程当然看不到改动，OBS 源也一直读原文件 | 新增「保存工程」`Ctrl+S` = 写回当前工程（`saveAs(true, true)`），写完 `path_ = f` 并 `reload()`；「另存工程为…」`Ctrl+Shift+S` 保留 |
+| 时间轴上把片段往前挪，画面内容"往前跳"，图还在原来的地方 | `commitTimeEdit` 里只要 `delta > 0` 就 `in_point += delta`，**整体平移被当成裁头** | 判 `sameLen`（时长没变）→ 整段平移，`in_point` 一律不动；只有真裁头（时长变了且起点右移）才推 `in_point` |
+| 编辑器存了，OBS 源画面还是旧的 | 源 `do_load` 之后不再看工程文件 | `pr_tick` 每秒 `stat` 一次（`st_mtime*1e6 + size`），变了就 `do_load` 自动重载，日志打 `工程文件有变化，自动重载` |
+
+真机验收（Termux aarch64 + OBS 33，工程《胡夏 - 那些年》）：
+
+- 拖 V15 片段 `0.00→371.20s` 到 `45.00→416.20s`，Ctrl+S
+- 对比保存前后的 `.prproj`：`#14 obj=292  45.000 → 416.200  in=3554.933`（`in` 一点没动），工程总长 `371.20 → 416.20`
+- 关掉编辑器重开：V15 仍在 45s 起，时间轴线延长到 06:40+，标题无 `*`
+- 保存瞬间源日志出现 `[prproj] 工程文件有变化，自动重载`，OBS 画面跟着更新
+
+> 顺带：`APOE_AUTO_EDITOR=1` 环境变量可在启动 3 秒后自动弹编辑器，默认关闭，只在无人值守调试时用。

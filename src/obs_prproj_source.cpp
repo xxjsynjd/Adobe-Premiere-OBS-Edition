@@ -23,6 +23,7 @@
 #include <thread>
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <sys/resource.h>
 #include <memory>
@@ -185,6 +186,9 @@ struct PrSource {
     std::string warnings_joined;
 
     std::string project_path, media_root, canvas_str;
+    // 工程文件指纹（mtime 秒 + 字节数）：编辑器保存后源能自己发现并重载
+    long long proj_stamp = 0;
+    int64_t next_stat_ns = 0;
     std::string proxy_dir;      // 代理剪辑目录
     bool use_proxy = false;     // 代理剪辑开关
     std::atomic<bool> loop{true};
@@ -346,6 +350,9 @@ static void do_load(PrSource *s) {
     s->load_error.clear();
     s->warnings_joined.clear();
     s->tl = pr::Timeline();
+    struct stat st0;
+    if (!s->project_path.empty() && stat(s->project_path.c_str(), &st0) == 0)
+        s->proj_stamp = (long long)st0.st_mtime * 1000000LL + (long long)(st0.st_size & 0xFFFFFF);
 
     if (s->project_path.empty()) {
         s->load_error = "没选工程文件";
@@ -962,6 +969,23 @@ static void pr_tick(void *data, float seconds) {
         return;
 
     s->last_tick_ns = os_gettime_ns();
+
+    // 工程文件被改过（编辑器保存 / 用户拿别的工具另存）就自己重载，
+    // 否则时间轴上挪了片段、画面还停在旧位置。每秒查一次，代价就是一次 stat。
+    if (s->loaded && os_gettime_ns() >= s->next_stat_ns) {
+        s->next_stat_ns = os_gettime_ns() + 1000000000LL;
+        struct stat st;
+        if (stat(s->project_path.c_str(), &st) == 0) {
+            long long now_stamp =
+                (long long)st.st_mtime * 1000000LL + (long long)(st.st_size & 0xFFFFFF);
+            if (s->proj_stamp != 0 && now_stamp != s->proj_stamp) {
+                blog(LOG_INFO, "[prproj] 工程文件有变化，自动重载");
+                do_load(s);
+                if (!s->loaded)
+                    return;
+            }
+        }
+    }
 
     // 时间轴由音频泵驱动（按 48k 样本匀速走），画面卡多久都不影响它
     if (s->playing.load()) {

@@ -4,6 +4,8 @@
 #ifdef APOE_WITH_EDITOR
 #include <obs-frontend-api.h>
 
+#include <QTimer>
+
 #include <string>
 
 #include "editor/editor.hpp"
@@ -65,6 +67,9 @@ bool obs_module_load(void)
         blog(LOG_WARNING, "[prproj] 宿主没导出 obs_frontend_add_tools_menu_item："
                           "工具菜单不出现，源右键菜单仍可用");
     apoe::install_source_menu_hook();
+    // 调试用：APOE_AUTO_EDITOR=1 时载入后自动弹编辑器（默认不开，不设环境变量就没这行为）
+    if (qEnvironmentVariableIsSet("APOE_AUTO_EDITOR"))
+        QTimer::singleShot(3000, [] { apoe::open_editor("", "", ""); });
     blog(LOG_INFO, "[prproj] 剪辑编辑器：工具菜单 + 源右键菜单 已就位");
 #endif
     blog(LOG_INFO, "[prproj] 插件载入成功（libobs API %d）", LIBOBS_API_MAJOR_VER);

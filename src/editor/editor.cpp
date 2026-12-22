@@ -777,6 +777,9 @@ private:
         auto *tlDock = new QDockWidget(QStringLiteral("时间轴"), this);
         auto *scroll = new QScrollArea;
         scroll->setWidgetResizable(false);
+        // 别让内容的 sizeHint 变成滚动区自己的 sizeHint：时间轴是"有多高就画多少"，
+        // 47 条轨道的内容高 1438 会把整个窗口的最小高度顶到 1438（屏幕才 1215）。
+        scroll->setSizeAdjustPolicy(QAbstractScrollArea::AdjustIgnored);
         tlv_ = new TimelineView;
         tlv_->onSeek = [this](double t) { seek(t, true); };
         tlv_->onSelect = [this](int idx) {
@@ -799,7 +802,7 @@ private:
         scroll->setStyleSheet("QScrollArea{background:#1e1e1e;border:0}");
         tlDock->setWidget(scroll);
         addDockWidget(Qt::BottomDockWidgetArea, tlDock);
-        tlDock->setMinimumHeight(170);
+        tlDock->setMinimumHeight(240);
 
         // 右下方：ONNX 推理（GPU 后端：CUDA / TensorRT / DirectML）
         auto *onnxDock = new QDockWidget(QStringLiteral("ONNX 推理"), this);
@@ -841,6 +844,9 @@ private:
         proj->addAction(QStringLiteral("打开工程…"), this, [this] { openDialog(); });
         proj->addAction(QStringLiteral("重新载入"), this, [this] { reload(); });
         proj->addSeparator();
+        QAction *saveHere = proj->addAction(QStringLiteral("保存工程"), this,
+                                            [this] { saveAs(true, true); });
+        saveHere->setShortcut(QKeySequence::Save);
         QAction *saveA = proj->addAction(QStringLiteral("另存工程为…"), this, [this] { saveAs(); });
         saveA->setShortcut(QKeySequence::SaveAs);
         proj->addAction(QStringLiteral("另存副本（不弹窗）"), this, [this] { saveAs(true); });
@@ -1077,9 +1083,11 @@ private:
         c.after = c.before;
         c.after.s = nS;
         c.after.e = nE;
-        // 裁头（左边缘左边的部分要跳过去），源入点跟着走
+        // 只有"裁头"才推源入点；整体平移（时长没变）绝不能动 in_point，
+        // 否则片段挪了位置、画面内容也跟着跳，看起来就是"图还在原地"。
         double delta = nS - oS;
-        if (delta > 1e-6)
+        bool sameLen = qAbs((oE - oS) - (nE - nS)) < 1e-6;
+        if (!sameLen && delta > 1e-6)
             c.after.in = qMax(0.0, c.before.in + delta);
         applyVal(idx, c.after);
         undo_.push_back(c);
@@ -1208,7 +1216,8 @@ private:
     }
 
     // 另存工程：保真补丁写回
-    void saveAs(bool quick = false) {
+    // overwrite=true：直接写回当前工程（Ctrl+S）；否则另存副本
+    void saveAs(bool quick = false, bool overwrite = false) {
         if (!hasProj_) {
             QMessageBox::information(this, QStringLiteral("另存"), QStringLiteral("还没载入工程"));
             return;
@@ -1216,7 +1225,9 @@ private:
         QString def = QFileInfo(path_).dir().filePath(QFileInfo(path_).completeBaseName() +
                                                      QStringLiteral(" - APOE.prproj"));
         QString f = def;
-        if (!quick) {
+        if (overwrite) {
+            f = path_;                       // 覆盖当前工程，源那边靠 mtime 自己重载
+        } else if (!quick) {
             f = QFileDialog::getSaveFileName(this, QStringLiteral("另存 Premiere 工程"), def,
                                              QStringLiteral("Premiere 工程 (*.prproj)"));
             if (f.isEmpty())
@@ -1260,8 +1271,13 @@ private:
             if (!fxerr.empty())
                 werr += (werr.empty() ? "" : "；") + fxerr;
         }
+        if (overwrite) {
+            path_ = f;
+            reload();      // 以刚写回的文件为准重建时间轴（清脏标记、清撤销栈）
+        }
         setWindowTitle(QStringLiteral("APOE 剪辑编辑器 — ") + QFileInfo(f).fileName());
-        QString msg = QStringLiteral("已另存：\n%1\n\n改动片段 %2 个，删除 %3 个，写入补丁 %4 条。")
+        QString msg = QStringLiteral("%1：\n%2\n\n改动片段 %3 个，删除 %4 个，写入补丁 %5 条。")
+                          .arg(overwrite ? QStringLiteral("已保存") : QStringLiteral("已另存"))
                           .arg(f)
                           .arg(changed)
                           .arg(removed)
