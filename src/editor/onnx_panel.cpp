@@ -21,6 +21,7 @@
 #include <QMessageBox>
 #include <QPushButton>
 #include <QSettings>
+#include <QSpacerItem>
 #include <QSpinBox>
 #include <QVBoxLayout>
 #include <QCheckBox>
@@ -178,7 +179,7 @@ private:
         thrSpin_->setSpecialValueText(QStringLiteral("线程 自动"));
         nr->addWidget(devSpin_);
         nr->addWidget(thrSpin_);
-        mf->addStretch(1);
+        mf->addItem(new QSpacerItem(0, 0, QSizePolicy::Minimum, QSizePolicy::Expanding));
         mf->addRow(QStringLiteral("资源"), nr);
 
         loadBtn_ = new QPushButton(QStringLiteral("加载模型"));

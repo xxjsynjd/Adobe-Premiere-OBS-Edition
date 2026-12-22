@@ -35,8 +35,8 @@ QWidget *make_param_form(QWidget *parent, const std::vector<fx::ParamSpec> &spec
         }
         QString val = QString::fromStdString(cur);
         QString label = QString::fromStdString(sp.label);
-        if (!sp.desc.empty())
-            label.setToolTip(QString::fromStdString(sp.desc));
+        const QString descTip = QString::fromStdString(sp.desc);
+        (void)descTip;
         std::string key = sp.key;
 
         if (sp.type == "bool") {

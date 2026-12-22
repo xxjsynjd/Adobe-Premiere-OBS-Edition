@@ -823,13 +823,13 @@ private:
         addDockWidget(Qt::RightDockWidgetArea, onnxDock);
         onnxDock->setMinimumWidth(320);
         // 效果插件（读指定目录下的可执行文件）
-        auto *fxDock = new QDockWidget(QStringLiteral("效果插件"), this);
-        fxDock->setWidget(apoe::editor::make_fx_panel(fxDock, grab));
-        addDockWidget(Qt::RightDockWidgetArea, fxDock);
-        fxDock->setMinimumWidth(320);
+        auto *fxpDock = new QDockWidget(QStringLiteral("效果插件"), this);
+        fxpDock->setWidget(apoe::editor::make_fx_panel(fxpDock, grab));
+        addDockWidget(Qt::RightDockWidgetArea, fxpDock);
+        fxpDock->setMinimumWidth(320);
         if (ecDock_) {
             tabifyDockWidget(ecDock_, onnxDock);
-            tabifyDockWidget(onnxDock, fxDock);
+            tabifyDockWidget(onnxDock, fxpDock);
         }
     }
 
@@ -967,7 +967,7 @@ private:
         // 侧车：片段上挂的效果插件（工程文件里没有这个概念）
         {
             std::string fxerr;
-            load_clip_fx(path_.toStdString(), tl, fxerr);
+            editor::load_clip_fx(path_.toStdString(), tl, fxerr);
         }
         {
             std::lock_guard<std::mutex> lk(wm_);
@@ -1253,7 +1253,7 @@ private:
         {
             std::string fxerr;
             std::lock_guard<std::mutex> lk(wm_);
-            save_clip_fx(f.toStdString(), tl_, fxerr);
+            editor::save_clip_fx(f.toStdString(), tl_, fxerr);
             if (!fxerr.empty())
                 werr += (werr.empty() ? "" : "；") + fxerr;
         }
@@ -1370,7 +1370,7 @@ private:
             return;
         std::string err;
         std::lock_guard<std::mutex> lk(wm_);  // tl_ 被渲染线程读着，写侧车时别让它半改
-        save_clip_fx(path_.toStdString(), tl_, err);
+        editor::save_clip_fx(path_.toStdString(), tl_, err);
     }
 
     void addFxPayload(int idx, const std::string &payload) {
@@ -1572,6 +1572,7 @@ private:
             }
             it->setExpanded(true);
         }
+    }
 
     // ── 渲染线程 ──
     void startWorker() {
@@ -1634,8 +1635,6 @@ private:
                 }
             }
         });
-    }
-
     }
 
     void stopWorker() {

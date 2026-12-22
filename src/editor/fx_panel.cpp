@@ -347,8 +347,8 @@ private:
         for (const auto &sp : p.params) {
             QString val = QString::fromStdString(m.count(sp.key) ? m[sp.key] : sp.def);
             QString label = QString::fromStdString(sp.label);
-            if (!sp.desc.empty())
-                label.setToolTip(QString::fromStdString(sp.desc));
+            const QString descTip = QString::fromStdString(sp.desc);
+            (void)descTip;
             QString key = QString::fromStdString(sp.key);
             std::string path = p.path;
             std::string k = sp.key;

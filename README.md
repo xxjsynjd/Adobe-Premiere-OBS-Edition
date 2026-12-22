@@ -451,3 +451,20 @@ param.gain=0.35
 ```
 
 打开工程时按 ObjectID 认回来（`load_clip_fx`），另存时跟着一起写（`save_clip_fx`）。往返实测：两个片段、一个按 `OBJ-1`、一个按 `#1` 兜底，中文插件名、bool、多参数全部无损。
+
+## 1.7.1 · 首次在设备上编过（Termux aarch64）
+
+1.7.0 的源码是**第一次真正过编译器**，一次补齐了从 1.4.0 起就存在、但因为没编过而没暴露的 GUI 问题：
+
+| 文件 | 问题 | 修法 |
+|---|---|---|
+| `editor.cpp` | `startWorker` 之后多出一个 `}`，整个类被提前闭合（一堆"未声明标识符"的假错误） | 删掉多余的 `}` |
+| `editor.cpp` | 左侧「效果面板」和右侧「效果插件」两个 dock 都叫 `fxDock` | 右侧改名 `fxpDock` |
+| `editor.cpp` | 匿名单命名空间里调不到 `apoe::editor::load_clip_fx` | 加 `editor::` 限定 |
+| `onnx_panel.cpp` | `QFormLayout` 没有 `addStretch` | 改用 `QSpacerItem` |
+| `fx_panel.cpp` / `fx_param_widgets.cpp` | 对 `QString` 调 `setToolTip` | 参数描述改成独立变量，不再贴在字符串上 |
+| `plugin-main.cpp` | 直接调 `obs_frontend_add_tools_menu_item`，宿主没导出时**整个插件 dlopen 失败**（平板 Termux 版就是） | 改 `dlsym` 运行时查找，找不到只少一个菜单项 |
+
+最后一条是设备上真正卡住的地方：日志里 `dlopen failed: cannot locate symbol "obs_frontend_add_tools_menu_item"` → `Module ... not loaded` → 连 `prproj_timeline` 源都创建失败。改成运行时查找后，插件正常载入（libobs API 33），源也回来。
+
+另外：不正常退出会在 `~/.config/obs-studio/.sentinel/` 留 `run_*` 目录，下次启动 OBS 会弹"安全模式"对话框并阻塞（日志停在 `Crash or unclean shutdown detected`）。排查时把这目录删掉即可。
