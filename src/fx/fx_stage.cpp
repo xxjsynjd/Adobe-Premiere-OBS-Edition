@@ -90,22 +90,20 @@ struct Runtime::Impl {
         }
         procs.clear();
         st.chain.clear();
+        st.links.clear();
         cur_w = cur_h = 0;
     }
 
     // 建链（工作线程里调用，不能持 mu —— start 可能阻塞在 exec 上）
     bool ensure_chain(int w, int h, std::string &err) {
-        std::vector<std::string> paths;
-        std::vector<std::pair<std::string, std::string>> params;
+        std::vector<ChainEntry> chain;
         int fps = 30;
         {
             std::lock_guard<std::mutex> lk(mu);
-            paths = cfg.plugins;
-            params = cfg.params;
+            chain = cfg.chain;
             fps = cfg.fps;
         }
-        if (!procs.empty() && cur_w == w && cur_h == h &&
-            procs.size() == paths.size()) {
+        if (!procs.empty() && cur_w == w && cur_h == h && procs.size() == chain.size()) {
             bool all_alive = true;
             for (auto *p : procs)
                 if (!p->alive())
@@ -117,14 +115,16 @@ struct Runtime::Impl {
             std::lock_guard<std::mutex> lk(mu);
             kill_chain_locked();
         }
-        if (paths.empty()) {
+        if (chain.empty()) {
             err = "链里没有插件";
             return false;
         }
 
         std::vector<Proc *> made;
         std::vector<std::string> names;
-        for (const auto &p : paths) {
+        std::vector<LinkStat> links;
+        for (const auto &ent : chain) {
+            const std::string &p = ent.path;
             Launch l;
             l.path = p;
             l.args = {"--w", std::to_string(w), "--h", std::to_string(h), "--fps",
@@ -133,7 +133,7 @@ struct Runtime::Impl {
             l.env.push_back({"APOE_FX_H", std::to_string(h)});
             l.env.push_back({"APOE_FX_FPS", std::to_string(fps)});
             l.env.push_back({"APOE_FX_FMT", "rgba8"});
-            for (const auto &kv : params)
+            for (const auto &kv : ent.params)
                 l.env.push_back({"APOE_PARAM_" + kv.first, kv.second});
             auto *pr = new Proc;
             std::string e;
@@ -148,6 +148,10 @@ struct Runtime::Impl {
             }
             made.push_back(pr);
             names.push_back(base_name(p));
+            LinkStat ls;
+            ls.path = p;
+            ls.name = base_name(p);
+            links.push_back(ls);
         }
 
         std::lock_guard<std::mutex> lk(mu);
@@ -155,6 +159,7 @@ struct Runtime::Impl {
         cur_w = w;
         cur_h = h;
         st.chain = names;
+        st.links = links;
         return true;
     }
 
@@ -207,11 +212,29 @@ struct Runtime::Impl {
                 cur_procs = procs;
             }
             std::vector<uint8_t> *a = &work, *b = &tmp;
+            int idx = 0;
             for (auto *p : cur_procs) {
-                if (!p->write_all(a->data(), n, err) || !p->read_all(b->data(), n, err)) {
+                auto p0 = std::chrono::steady_clock::now();
+                bool one = p->write_all(a->data(), n, err) && p->read_all(b->data(), n, err);
+                double pms = std::chrono::duration<double, std::milli>(
+                                 std::chrono::steady_clock::now() - p0)
+                                 .count();
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    if (idx < (int)st.links.size()) {
+                        LinkStat &ls = st.links[idx];
+                        ls.frames++;
+                        ls.last_ms = pms;
+                        ls.avg_ms = ls.frames > 1 ? (ls.avg_ms * 0.9 + pms * 0.1) : pms;
+                        if (!one)
+                            ls.last_error = err;
+                    }
+                }
+                if (!one) {
                     ok = false;
                     break;
                 }
+                ++idx;
                 std::swap(a, b);
             }
             if (dbg)
@@ -267,7 +290,7 @@ bool Runtime::configure(const Cfg &cfg, std::string &err) {
     }
     if (cfg.stage == Stage::Off)
         return true;
-    if (cfg.plugins.empty()) {
+    if (cfg.chain.empty()) {
         err = "没有选中任何效果插件";
         return false;
     }
@@ -388,10 +411,12 @@ bool save_cfg(const std::string &path, const Cfg &cfg, std::string &err) {
     f << "dir=" << cfg.dir << "\n";
     f << "fps=" << cfg.fps << "\n";
     f << "verbose=" << (cfg.verbose ? 1 : 0) << "\n";
-    for (const auto &p : cfg.plugins)
-        f << "plugin=" << p << "\n";
-    for (const auto &kv : cfg.params)
-        f << "param." << kv.first << "=" << kv.second << "\n";
+    for (const auto &e : cfg.chain) {
+        f << "[plugin]\n";
+        f << "path=" << e.path << "\n";
+        for (const auto &kv : e.params)
+            f << "param." << kv.first << "=" << kv.second << "\n";
+    }
     return true;
 }
 
@@ -403,10 +428,17 @@ bool load_cfg(const std::string &path, Cfg &cfg, std::string &err) {
     }
     cfg = Cfg();
     std::string line;
+    ChainEntry *cur = nullptr;  // 指向当前 [plugin] 段
+    std::vector<std::pair<std::string, std::string>> legacy_params;
     while (std::getline(f, line)) {
         line = trim(line);
         if (line.empty() || line[0] == '#')
             continue;
+        if (line == "[plugin]") {
+            cfg.chain.push_back(ChainEntry());
+            cur = &cfg.chain.back();
+            continue;
+        }
         size_t eq = line.find('=');
         if (eq == std::string::npos)
             continue;
@@ -420,10 +452,36 @@ bool load_cfg(const std::string &path, Cfg &cfg, std::string &err) {
             cfg.fps = atoi(v.c_str());
         else if (k == "verbose")
             cfg.verbose = (atoi(v.c_str()) != 0);
-        else if (k == "plugin")
-            cfg.plugins.push_back(v);
-        else if (k.rfind("param.", 0) == 0)
-            cfg.params.push_back({k.substr(6), v});
+        else if (k == "path") {
+            if (!cur) {  // 老格式兜底：没有 [plugin] 也能读
+                cfg.chain.push_back(ChainEntry());
+                cur = &cfg.chain.back();
+            }
+            cur->path = v;
+        } else if (k.rfind("param.", 0) == 0) {
+            auto kv = std::make_pair(k.substr(6), v);
+            if (cur)
+                cur->params.push_back(kv);
+            else
+                legacy_params.push_back(kv);
+        } else if (k == "plugin") {
+            // 1.5.0 的老键：plugin=<路径>，没有自己的参数
+            cfg.chain.push_back(ChainEntry());
+            cfg.chain.back().path = v;
+            cur = &cfg.chain.back();
+        }
+    }
+    // 老格式的全局 param.* 一律补给没参数的插件（迁移友好）
+    if (!legacy_params.empty()) {
+        for (auto &e : cfg.chain)
+            if (e.params.empty())
+                e.params = legacy_params;
+    }
+    for (auto it = cfg.chain.begin(); it != cfg.chain.end();) {
+        if (it->path.empty())
+            it = cfg.chain.erase(it);
+        else
+            ++it;
     }
     if (cfg.fps <= 0)
         cfg.fps = 30;

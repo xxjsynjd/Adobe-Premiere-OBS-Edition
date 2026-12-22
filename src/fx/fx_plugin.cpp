@@ -2,6 +2,7 @@
 #include "fx_plugin.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
 
@@ -23,8 +24,7 @@ namespace fx {
 
 namespace {
 
-// 极简 JSON 取值：只认 "key": <value> 这一层，够解析 probe 的自述。
-// 返回值的原始切片（字符串已去引号、反转义 \" \\ \n）。
+// 极简 JSON：够解析 probe 那一行自述。不做完整语法校验，遇到坏数据就当没有。
 bool json_value(const std::string &s, const std::string &key, std::string &out) {
     std::string pat = "\"" + key + "\"";
     size_t p = 0;
@@ -42,7 +42,8 @@ bool json_value(const std::string &s, const std::string &key, std::string &out) 
             for (size_t i = v + 1; i < s.size(); ++i) {
                 if (s[i] == '\\' && i + 1 < s.size()) {
                     char n = s[i + 1];
-                    // \uXXXX：Python 的 json.dumps 默认就把中文转成这个，不处理会显示成 u5148u597d
+                    // \uXXXX：Python 的 json.dumps 默认把中文转成这个，
+                    // 不处理的话面板上就显示成 u5148u597d 这种
                     if (n == 'u' && i + 5 < s.size()) {
                         char hex[5] = {s[i + 2], s[i + 3], s[i + 4], s[i + 5], 0};
                         unsigned cp = (unsigned)strtoul(hex, nullptr, 16);
@@ -71,9 +72,8 @@ bool json_value(const std::string &s, const std::string &key, std::string &out) 
             }
             return false;
         }
-        // 数字 / true / false / null
         size_t e = v;
-        while (e < s.size() && s[e] != ',' && s[e] != '}' && s[e] != '\n')
+        while (e < s.size() && s[e] != ',' && s[e] != '}' && s[e] != ']' && s[e] != '\n')
             ++e;
         std::string raw = s.substr(v, e - v);
         while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r'))
@@ -84,14 +84,101 @@ bool json_value(const std::string &s, const std::string &key, std::string &out) 
     return false;
 }
 
+bool json_number(const std::string &s, const std::string &key, double &v) {
+    std::string raw;
+    if (!json_value(s, key, raw) || raw.empty())
+        return false;
+    char *end = nullptr;
+    double d = strtod(raw.c_str(), &end);
+    if (end == raw.c_str())
+        return false;
+    v = d;
+    return true;
+}
+
+// 从 s[open]（'{' 或 '['）找匹配的闭合位置；字符串里的括号不算
+size_t match_bracket(const std::string &s, size_t open) {
+    if (open >= s.size())
+        return std::string::npos;
+    char o = s[open], c = (o == '{') ? '}' : ']';
+    int depth = 0;
+    bool in_str = false, esc = false;
+    for (size_t i = open; i < s.size(); ++i) {
+        char ch = s[i];
+        if (in_str) {
+            if (esc)
+                esc = false;
+            else if (ch == '\\')
+                esc = true;
+            else if (ch == '"')
+                in_str = false;
+            continue;
+        }
+        if (ch == '"') {
+            in_str = true;
+            continue;
+        }
+        if (ch == o)
+            ++depth;
+        else if (ch == c) {
+            if (--depth == 0)
+                return i;
+        }
+    }
+    return std::string::npos;
+}
+
+void json_string_array(const std::string &s, const std::string &key, std::vector<std::string> &out) {
+    std::string pat = "\"" + key + "\"";
+    size_t p = s.find(pat);
+    if (p == std::string::npos)
+        return;
+    size_t br = s.find('[', p);
+    if (br == std::string::npos)
+        return;
+    size_t end = match_bracket(s, br);
+    if (end == std::string::npos)
+        end = s.size() - 1;
+    size_t i = br + 1;
+    while (i <= end) {
+        size_t q = s.find('"', i);
+        if (q == std::string::npos || q >= end)
+            break;
+        std::string item;
+        size_t j = q + 1;
+        for (; j < end; ++j) {
+            if (s[j] == '\\' && j + 1 < end) {
+                item += s[j + 1];
+                ++j;
+                continue;
+            }
+            if (s[j] == '"')
+                break;
+            item += s[j];
+        }
+        out.push_back(item);
+        i = j + 1;
+    }
+}
+
+std::string norm_type(const std::string &t) {
+    std::string s;
+    for (char c : t)
+        s += (char)tolower((unsigned char)c);
+    if (s == "float" || s == "double" || s == "number" || s == "slider" || s == "range")
+        return "float";
+    if (s == "int" || s == "integer" || s == "spin")
+        return "int";
+    if (s == "bool" || s == "boolean" || s == "check" || s == "checkbox")
+        return "bool";
+    if (s == "enum" || s == "select" || s == "choice" || s == "combo")
+        return "enum";
+    return "text";
+}
+
 std::string base_name(const std::string &path) {
     size_t p = path.find_last_of("/\\");
     return p == std::string::npos ? path : path.substr(p + 1);
-}
-
-std::string dir_of(const std::string &path) {
-    size_t p = path.find_last_of("/\\");
-    return p == std::string::npos ? std::string(".") : path.substr(0, p);
 }
 
 bool is_abs(const std::string &p) {
@@ -112,7 +199,7 @@ std::string join_path(const std::string &a, const std::string &b) {
 #endif
 }
 
-// 取名字的两段：`10-invert.py` → "invert"（去掉序号前缀与扩展名）
+// `10-invert.py` → "invert"（去掉序号前缀与扩展名）
 std::string pretty_name(const std::string &file) {
     std::string n = file;
     size_t dot = n.find_last_of('.');
@@ -167,8 +254,8 @@ std::string default_fx_dir() {
     return "fx";
 }
 
-Plugin probe_one(const std::string &path, int probe_timeout_ms) {
-    Plugin p;
+PluginInfo probe_one(const std::string &path, int probe_timeout_ms) {
+    PluginInfo p;
     p.path = path;
     p.name = pretty_name(base_name(path));
 
@@ -187,6 +274,7 @@ Plugin probe_one(const std::string &path, int probe_timeout_ms) {
         return p;
     }
     p.probed = true;
+    p.raw_json = out;  // 原样留着，面板全文显示
 
     std::string v;
     if (json_value(out, "name", v) && !v.empty())
@@ -195,38 +283,63 @@ Plugin probe_one(const std::string &path, int probe_timeout_ms) {
         p.version = v;
     if (json_value(out, "desc", v))
         p.desc = v;
+    if (json_value(out, "vendor", v))
+        p.vendor = v;
     if (json_value(out, "api", v) && !v.empty())
         p.api = atoi(v.c_str());
     if (p.api == 0)
         p.api = 1;
 
-    // params 数组：扫每个 {"key":...}
-    size_t pos = 0;
-    while ((pos = out.find("\"key\"", pos)) != std::string::npos) {
-        size_t obj_start = out.rfind('{', pos);
-        size_t obj_end = out.find('}', pos);
-        if (obj_start == std::string::npos || obj_end == std::string::npos)
-            break;
-        std::string obj = out.substr(obj_start, obj_end - obj_start + 1);
-        Param pr;
-        if (json_value(obj, "key", v))
-            pr.key = v;
-        if (json_value(obj, "label", v))
-            pr.label = v;
-        if (json_value(obj, "default", v))
-            pr.def = v;
-        if (!pr.key.empty()) {
-            if (pr.label.empty())
-                pr.label = pr.key;
-            p.params.push_back(pr);
+    // params：按括号配对切对象（options 里可能还有嵌套数组）
+    size_t kp = out.find("\"params\"");
+    if (kp != std::string::npos) {
+        size_t br = out.find('[', kp);
+        size_t ob0 = out.find('{', kp);
+        if (br != std::string::npos && (ob0 == std::string::npos || br < ob0)) {
+            size_t arr_end = match_bracket(out, br);
+            if (arr_end == std::string::npos)
+                arr_end = out.size();
+            size_t i = br + 1;
+            while (i < arr_end) {
+                size_t ob = out.find('{', i);
+                if (ob == std::string::npos || ob >= arr_end)
+                    break;
+                size_t oe = match_bracket(out, ob);
+                if (oe == std::string::npos)
+                    break;
+                std::string obj = out.substr(ob, oe - ob + 1);
+                ParamSpec sp;
+                std::string t;
+                if (json_value(obj, "key", t))
+                    sp.key = t;
+                if (json_value(obj, "label", t))
+                    sp.label = t;
+                if (json_value(obj, "type", t))
+                    sp.type = norm_type(t);
+                if (json_value(obj, "default", t))
+                    sp.def = t;
+                if (json_value(obj, "desc", t) || json_value(obj, "tip", t))
+                    sp.desc = t;
+                json_number(obj, "min", sp.min);
+                json_number(obj, "max", sp.max);
+                json_number(obj, "step", sp.step);
+                json_string_array(obj, "options", sp.options);
+                if (!sp.key.empty()) {
+                    if (sp.label.empty())
+                        sp.label = sp.key;
+                    if (sp.type == "enum" && sp.options.empty())
+                        sp.type = "text";
+                    p.params.push_back(sp);
+                }
+                i = oe + 1;
+            }
         }
-        pos = obj_end + 1;
     }
     return p;
 }
 
-std::vector<Plugin> scan_dir(const std::string &dir_in, int probe_timeout_ms) {
-    std::vector<Plugin> out;
+std::vector<PluginInfo> scan_dir(const std::string &dir_in, int probe_timeout_ms) {
+    std::vector<PluginInfo> out;
     if (dir_in.empty())
         return out;
     std::string dir = dir_in;

@@ -358,3 +358,50 @@ Windows 把 `onnxruntime.dll` 放到 `obs64.exe` 同级即可；用 GPU 版时�
 
 ### 实测
 云主机 Ubuntu 22.04，96×64 RGBA：`10-invert.py → 20-gray.py` 两级链，单帧 3.9–7.2ms（Python，纯逐像素）。输入 (10,20,30) 稳定输出 (237,237,237)：invert 得 (245,235,225)，灰度加权 `0.299R+0.587G+0.114B` 得 236.8 → 237。
+
+## 1.6.0 · 效果数据全量透传给面板
+
+沿 PR 那套：选中一个效果，右边就是它自己的全部参数和实时数据，不再是一个全局 `k=v` 输入框。
+
+### 插件能声明的参数类型
+```json
+{"params":[
+  {"key":"gain","label":"强度","type":"float","default":"1.0","min":0,"max":1,"step":0.05,"desc":"0=原样"},
+  {"key":"hue","label":"色调","type":"enum","default":"warm","options":["warm","cool","green"]},
+  {"key":"flip_v","label":"垂直翻转","type":"bool","default":"0"},
+  {"key":"count","label":"次数","type":"int","default":"3","min":1,"max":9},
+  {"key":"lut","label":"LUT 路径","type":"text","default":""}
+]}
+```
+`type` 写错按 `text` 处理；`min==max` 表示不约束；`options` 缺了 `enum` 会自动降级成 `text`。另外还认 `vendor`（作者）。
+
+### 面板怎么透
+- 表格一行一个插件：勾选、名称、版本、说明、**运行（该级帧数 / 最近往返 ms / 均值，有错误标 ⚠）**、路径；
+- 选中一行，下面「参数」页按 `type` 自动生成控件：`float`→双精度框（带 min/max/step）、`int`→整数框、`bool`→勾选框、`enum`→下拉、`text`→单行输入；`desc` 挂成 tooltip；
+- 「探测数据」页把 `--apoe-probe` 的**原始 JSON 原文**整段显示 —— 插件想塞什么自定义字段都不用改 APOE，照样看得到；
+- 参数改动只进内存并标脏，点「应用并启用」才落到 `fx.ini` 并重启链（参数是启动时注入进程的）。
+
+### 每个插件各存各的参数
+`fx.ini` 从 1.5.0 的扁平格式升级为分段：
+```ini
+stage=2
+dir=/home/me/.config/obs-studio/plugin_config/obs-prproj-source/fx
+fps=30
+[plugin]
+path=/.../10-invert.py
+[plugin]
+path=/.../20-gray.py
+param.gain=0.5
+```
+老格式（`plugin=<路径>` + 全局 `param.*`）仍能读，全局参数会补给链里没有自己参数的插件，不用手改。
+
+### 实测
+三个示例插件（反色 0 参数 / 灰度 1 参数 float / 色调 4 参数 enum+float+bool+text）全部解析正确：
+
+| 链路 | 像素推导（输入 10,20,30） |
+|---|---|
+| invert | 245,235,225 |
+| → gray(gain=1) | 236.8 → **237** |
+| → tint(warm, 0.35) | **243,217,196**（237+18×0.35 / 237-57×0.35 / 237-117×0.35） |
+
+逐级耗时：invert 0.99ms、gray 2.93ms、tint 2.77ms（Python，96×64）。配置往返与老格式迁移都验证过。

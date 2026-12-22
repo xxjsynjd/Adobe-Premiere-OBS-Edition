@@ -3,8 +3,11 @@
 import sys, os, json
 
 if "--apoe-probe" in sys.argv:
-    print(json.dumps({"api": 1, "name": "灰度", "version": "1.0", "desc": "RGB 转亮度，可调强度",
-                      "params": [{"key": "gain", "label": "强度", "default": "1.0"}]},
+    print(json.dumps({"api": 1, "name": "灰度", "version": "1.1", "vendor": "apoe",
+                      "desc": "RGB 转亮度，强度可调",
+                      "params": [{"key": "gain", "label": "强度", "type": "float",
+                                  "default": "1.0", "min": 0, "max": 1, "step": 0.05,
+                                  "desc": "0=原样，1=全灰"}]},
                      ensure_ascii=False))
     sys.exit(0)
 

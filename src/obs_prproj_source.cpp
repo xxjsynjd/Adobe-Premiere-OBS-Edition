@@ -907,14 +907,14 @@ static void fx_boot_once() {
         std::string path = apoe::fx::default_cfg_path();
         if (!apoe::fx::load_cfg(path, cfg, err))
             return;
-        if (cfg.stage == apoe::fx::Stage::Off || cfg.plugins.empty())
+        if (cfg.stage == apoe::fx::Stage::Off || cfg.chain.empty())
             return;
         std::string e2;
         if (!apoe::fx::Runtime::get().configure(cfg, e2))
             blog(LOG_WARNING, "[apoe-fx] 效果链启动失败: %s", e2.c_str());
         else
             blog(LOG_INFO, "[apoe-fx] 已启用（%s，%d 个插件）", apoe::fx::stage_name(cfg.stage),
-                 (int)cfg.plugins.size());
+                 (int)cfg.chain.size());
     });
 }
 

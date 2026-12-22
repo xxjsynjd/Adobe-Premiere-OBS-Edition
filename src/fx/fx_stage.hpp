@@ -27,13 +27,28 @@ enum class Stage {
 const char *stage_name(Stage s);
 Stage stage_from_int(int v);
 
+// 链上的一节：一个插件 + 它自己的参数（以 APOE_PARAM_<key> 注入，互相不串）
+struct ChainEntry {
+    std::string path;
+    std::vector<std::pair<std::string, std::string>> params;
+};
+
 struct Cfg {
     Stage stage = Stage::Off;
-    std::string dir;                  // 扫描目录（空 = default_fx_dir()）
-    std::vector<std::string> plugins; // 生效的插件可执行文件（按顺序串联）
-    std::vector<std::pair<std::string, std::string>> params; // 以 APOE_PARAM_<KEY> 传进去
+    std::string dir;                 // 扫描目录（空 = default_fx_dir()）
+    std::vector<ChainEntry> chain;   // 按顺序串联
     int fps = 30;
     bool verbose = false;
+};
+
+// 单个插件的运行数据（面板逐行显示，跟 PR 的效果控件一个意思）
+struct LinkStat {
+    std::string path;
+    std::string name;
+    uint64_t frames = 0;    // 过手帧数
+    double last_ms = 0;     // 最近一次 write+read 往返
+    double avg_ms = 0;
+    std::string last_error;
 };
 
 struct Stats {
@@ -47,6 +62,7 @@ struct Stats {
     double avg_ms = 0;
     int w = 0, h = 0;
     std::vector<std::string> chain;  // 当前链里各插件的名字
+    std::vector<LinkStat> links;     // 逐级统计
     std::string last_error;
 };
 
