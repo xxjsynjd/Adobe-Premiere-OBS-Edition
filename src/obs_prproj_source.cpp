@@ -80,6 +80,7 @@ struct VideoLayer {
     double start = 0, end = 0;
     bool dynamic = false;
     bool still = false, still_got = false;
+    int64_t last_upd = 0;      // 上次真正换纹理的时刻（上传预算轮转用）
     double last_grab = -1e9;
 
     // 待上传的帧：tick 只写这里，纹理创建/更新一律放在 render 里做
@@ -112,6 +113,12 @@ static void vlayer_worker(VideoLayer *l);  // 前向声明：动态层创建时�
 // 全局解码闸门：4K 工程 16 层同时解会把 CPU 吃干净，音频子进程抢不到时间片就断续。
 // 限住并发，宁可画面更卡，也要让音频线程有饭吃。
 constexpr int MAX_CONCURRENT_DECODE = 2;
+
+// 每帧最多换几层纹理。软件渲染下真正的瓶颈是上传带宽：
+// 15 层 720p RGBA = 55MB/帧，30fps 就是 1.6GB/s，llvmpipe 根本吃不下。
+// 这里按"最久没更新"排队，只放前 N 层过去，其余层沿用旧纹理 ——
+// 就是 MLT/sdl2 consumer 的丢帧思路：宁可某层画面停两帧，也不让整体卡住。
+constexpr int MAX_UPLOAD_PER_FRAME = 5;
 std::mutex g_dec_mu;
 std::condition_variable g_dec_cv;
 int g_dec_running = 0;
@@ -452,7 +459,7 @@ static void sync_layers(PrSource *s) {
         lo.still = c.is_still;
         lo.fps = s->fps;
         // 弱机降负载：视频层最多吐 12fps（OBS 现在连 1fps 都出不满，多解的全是浪费）
-        lo.fps_cap = c.is_still ? 0.0 : 12.0;
+        lo.fps_cap = c.is_still ? 0.0 : 8.0;
 
         auto layer = std::make_unique<VideoLayer>();
         layer->clip_idx = (int)i;
@@ -595,6 +602,8 @@ static void request_dynamic_layer(PrSource *s, VideoLayer *l) {
 
 // 取新帧 → 纹理
 static void pump_video(PrSource *s) {
+    // 动画层：只投请求
+    std::vector<VideoLayer *> plain;
     for (auto &l : s->vlayers) {
         if (l->dynamic) {
             pr::Frame f;
@@ -618,7 +627,17 @@ static void pump_video(PrSource *s) {
             continue;
         }
         if (l->still && l->still_got)
-            continue;   // 静帧（PNG）拿到一帧就够了，别再占解码器
+            continue;   // 静帧（PNG）拿到一帧就够了
+        plain.push_back(l.get());
+    }
+
+    // 流式层：按"最久没换纹理"排队，只取前 N 层（上传预算）
+    std::stable_sort(plain.begin(), plain.end(),
+                     [](const VideoLayer *a, const VideoLayer *b) { return a->last_upd < b->last_upd; });
+    int budget = MAX_UPLOAD_PER_FRAME;
+    for (VideoLayer *l : plain) {
+        if (budget <= 0 && l->tex)
+            continue;   // 还没纹理的必须放行，否则永远是黑的
         pr::Frame f;
         if (!l->dec.poll(l->last_seq, f))
             continue;
@@ -629,6 +648,8 @@ static void pump_video(PrSource *s) {
         l->pend = std::move(f);
         l->pend_pl = l->pl;
         l->has_pend = true;
+        l->last_upd = (int64_t)os_gettime_ns();
+        --budget;
     }
 }
 
